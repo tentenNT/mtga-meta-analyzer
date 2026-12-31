@@ -36,6 +36,14 @@ ARCHETYPES_URL = (
     "archetypes_by_event_scope_and_rank_v2/free"
 )
 SITEMAP_URL = "https://mtga.untapped.gg/sitemap/constructed-archetypes.xml"
+DECKS_URL = (
+    "https://api.mtga.untapped.gg/api/v1/analytics/query/"
+    "decks_by_event_scope_and_rank_v2/free"
+)
+TITLES_URL = "https://mtgajson.untapped.gg/v1/latest/loc_en.json"
+# デッキリストの無料範囲。ALL では202が返り続け、上位ランク帯は
+# プレミアム限定フィルターのため無料経路に指定値が無い（2026-12-31実測）。
+DECKS_RANK = "BRONZE_TO_PLATINUM"
 
 REFETCH_INTERVAL = timedelta(hours=6)
 FORCE_MIN_INTERVAL = timedelta(seconds=60)
@@ -630,6 +638,166 @@ def parse_sitemap(body, headers):
     return names, charset, assumed
 
 
+# --- デッキリストと V4 デッキ文字列 ---
+
+def validate_decks(data):
+    if not isinstance(data, list) or not data:
+        raise FetchError("decks: デッキ一覧が空、または配列ではありません")
+    for item in data:
+        if not isinstance(item, dict):
+            raise FetchError("decks: 項目がオブジェクトではありません")
+        if not isinstance(item.get("ds"), str) or not item["ds"]:
+            raise FetchError("decks: ds が空でない文字列ではありません")
+        if not isinstance(item.get("ptg"), int) \
+                or isinstance(item.get("ptg"), bool):
+            raise FetchError("decks: ptg が整数ではありません")
+        rs = item.get("rs")
+        if rs is not None:
+            if not isinstance(rs, dict):
+                raise FetchError("decks: rs がオブジェクトではありません")
+            for rank_key, values in rs.items():
+                if not isinstance(values, list) or len(values) < 2 or \
+                        any(not isinstance(v, int) or isinstance(v, bool)
+                            or v < 0 for v in values[:2]):
+                    raise FetchError(
+                        f"decks: rs[{rank_key}] が試合数・勝数の組ではありません")
+                if values[1] > values[0]:
+                    raise FetchError(
+                        f"decks: rs[{rank_key}] の勝数が試合数を超えています")
+    return data
+
+
+class _VarintReader:
+    def __init__(self, buf):
+        self.buf = buf
+        self.i = 0
+
+    def byte(self):
+        if self.i >= len(self.buf):
+            raise FetchError("deckstring: 途中で終わっています")
+        value = self.buf[self.i]
+        self.i += 1
+        return value
+
+    def varint(self, soft=False):
+        if soft and self.i >= len(self.buf):
+            return 0
+        result = 0
+        shift = 0
+        while True:
+            if shift > 63:
+                raise FetchError("deckstring: varint が長すぎます")
+            byte = self.byte()
+            result |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                return result
+            shift += 7
+
+
+def _read_bucket(reader, qty_implicit):
+    """枚数バケット1つ分。titleId は累積差分で入っている。"""
+    out = {}
+    count = reader.varint()
+    cum = 0
+    for _ in range(count):
+        qty = qty_implicit if qty_implicit is not None else reader.varint()
+        if qty <= 0 or qty > 250:
+            raise FetchError(f"deckstring: 枚数が範囲外です（{qty}）")
+        cum += reader.varint()
+        if cum <= 0:
+            raise FetchError("deckstring: titleId が正ではありません")
+        out[cum] = out.get(cum, 0) + qty
+    return out
+
+
+def _read_board(reader):
+    out = {}
+    for qty in (1, 2, 3, 4, None):
+        for title_id, n in _read_bucket(reader, qty).items():
+            out[title_id] = out.get(title_id, 0) + n
+    return out
+
+
+def decode_deckstring(ds):
+    """V4 デッキ文字列を復号する。
+
+    戻り値は {"commanders": [titleId], "companions": [titleId],
+    "main": {titleId: 枚数}, "side": {titleId: 枚数}}。
+    形式は2026-12-31に実データ1,277件と既知デッキで突き合わせて確認した。
+    """
+    if not isinstance(ds, str) or not ds:
+        raise FetchError("deckstring: 空文字列です")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", ds):
+        raise FetchError("deckstring: base64url の文字集合ではありません")
+    try:
+        raw = base64.urlsafe_b64decode(ds + "=" * (-len(ds) % 4))
+    except Exception as exc:
+        raise FetchError("deckstring: base64url として読めません") from exc
+    reader = _VarintReader(raw)
+    if reader.byte() != 0:
+        raise FetchError("deckstring: 先頭バイトが0ではありません")
+    version = reader.varint()
+    if version != 4:
+        raise FetchError(f"deckstring: 未対応の版です（{version}）")
+    commanders, companions = [], []
+    count = reader.varint()
+    cum = 0
+    for _ in range(count):
+        cum += reader.varint()
+        if cum <= 0:
+            raise FetchError("deckstring: titleId が正ではありません")
+        mechanism = reader.varint()
+        if mechanism == 1:
+            commanders.append(cum)
+        elif mechanism == 2:
+            companions.append(cum)
+        else:
+            raise FetchError(
+                f"deckstring: 未知の機構タグです（{mechanism}）")
+    sections = {1: {}, 2: {}, 3: {}}
+    while True:
+        section = reader.varint(soft=True)
+        if section == 0:
+            break
+        board = _read_board(reader)
+        if section in sections:
+            if sections[section]:
+                raise FetchError(
+                    f"deckstring: セクション {section} が重複しています")
+            sections[section] = board
+        # セクション3（wishboard相当）と未知セクションは読み捨てる。
+        # 終端0以降の末尾バイトは将来の追加に備えて無視する。
+    return {
+        "commanders": commanders,
+        "companions": companions,
+        "main": sections[1],
+        "side": sections[2],
+    }
+
+
+def parse_titles(body, headers, wanted_ids):
+    """loc_en.json から必要な titleId の英語名だけを取り出す。"""
+    data, charset, assumed = parse_json_body(body, headers, "titles")
+    if not isinstance(data, list) or not data:
+        raise FetchError("titles: 対応表が空、または配列ではありません")
+    titles = {}
+    for row in data:
+        if isinstance(row, dict) and isinstance(row.get("id"), int) \
+                and not isinstance(row.get("id"), bool) \
+                and isinstance(row.get("text"), str) and row["text"] \
+                and row["id"] in wanted_ids:
+            titles[row["id"]] = row["text"]
+    return titles, charset, assumed
+
+
+def deck_matches(entry):
+    """rs（ランク帯別 [試合数, 勝数, 平均秒]）から合計試合数と勝数を返す。"""
+    rs = entry.get("rs") or {}
+    matches = sum(values[0] for values in rs.values())
+    wins = sum(values[1] for values in rs.values())
+    return matches, wins
+
+
 # --- 状態とスナップショット ---
 
 def condition_key(event, period_id, rank, decks):
@@ -771,7 +939,8 @@ def load_snapshot(path):
     return snap
 
 
-def latest_snapshot(data_dir, event=None, rank=None, period_id=None):
+def latest_snapshot(data_dir, event=None, rank=None, period_id=None,
+                    decks=None):
     snap_dir = Path(data_dir) / "snapshots"
     if not snap_dir.exists():
         return None
@@ -787,6 +956,8 @@ def latest_snapshot(data_dir, event=None, rank=None, period_id=None):
         if rank and query.get("rank") != rank:
             continue
         if period_id is not None and query.get("period_id") != period_id:
+            continue
+        if decks is not None and bool(query.get("decks")) != decks:
             continue
         fetched_at = parse_iso(snap["fetched_at"])
         if best is None or fetched_at > best[0]:
