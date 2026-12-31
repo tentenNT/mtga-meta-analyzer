@@ -32,6 +32,7 @@ python3 src/compare.py --old-period 775 --new-period 800 --json
 # デッキリストも取得してカード採用率を出す
 python3 src/fetch.py --decks
 python3 src/decks.py --archetype mono-white-auras --top 30
+python3 src/decks.py --rank-band p --top 30  # Platinum帯だけ
 python3 src/decks.py --card-db /path/to/cards.sqlite3 --json
 ```
 

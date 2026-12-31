@@ -313,7 +313,9 @@ Untapped.ggの画面が裏で呼ぶ分析APIを使う。公式公開APIではな
   片方の期間にしか無いアーキタイプは「新規」「消滅」として示し、
   無い側の数字を0として扱わない。
 - `src/decks.py`: カード採用率を出す。`--archetype <ID|slug>`、
-  `--board main|side`、`--top`、`--card-db`、`--json`。
+  `--board main|side`、`--rank-band b|s|g|p`（その帯の試合がある
+  デッキだけを対象にし、試合数加重もその帯だけで計算する）、
+  `--top`、`--card-db`、`--json`。
 
 出力はまずテキスト表とし、機械可読なJSON出力（`--json`）も付ける。
 アーキタイプ名は当面slugを整形して表示する。日本語の対応表を

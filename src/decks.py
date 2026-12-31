@@ -19,6 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common
 from common import FetchError
 
+RANK_BAND_NAMES = {"b": "Bronze", "s": "Silver", "g": "Gold",
+                   "p": "Platinum"}
+
 
 def build_parser():
     parser = argparse.ArgumentParser(
@@ -30,6 +33,10 @@ def build_parser():
                         help="アーキタイプIDまたはslugで絞る")
     parser.add_argument("--board", default="main", choices=["main", "side"],
                         help="対象ボード（既定: main）")
+    parser.add_argument("--rank-band", default=None,
+                        choices=["b", "s", "g", "p"],
+                        help="rs のランク帯で絞る（b=Bronze、s=Silver、g=Gold、"
+                             "p=Platinum）。試合数加重もその帯だけで計算する")
     parser.add_argument("--top", type=int, default=30)
     parser.add_argument("--card-db", default=None,
                         help="mtg-card-db のSQLite（日本語名表示用、任意）")
@@ -66,7 +73,7 @@ def load_japanese_names(card_db_path, english_names):
         raise FetchError(f"カードDBを読めませんでした: {exc}") from exc
 
 
-def build_adoption(snapshot, archetype=None, board="main"):
+def build_adoption(snapshot, archetype=None, board="main", rank_band=None):
     responses = snapshot.get("responses", {})
     if "decks" not in responses:
         raise FetchError(
@@ -104,8 +111,13 @@ def build_adoption(snapshot, archetype=None, board="main"):
 
     entries = [e for e in decks_data
                if archetype_id is None or e["ptg"] == archetype_id]
+    if rank_band is not None:
+        entries = [e for e in entries
+                   if common.deck_matches(e, rank_band)[0] > 0]
     if not entries:
-        raise FetchError("対象デッキが0件です")
+        raise FetchError(
+            "対象デッキが0件です"
+            + (f"（ランク帯 {rank_band}）" if rank_band else ""))
 
     deck_count = len(entries)
     total_matches = 0
@@ -116,7 +128,7 @@ def build_adoption(snapshot, archetype=None, board="main"):
     unknown_ids = set()
     for entry in entries:
         decoded = common.decode_deckstring(entry["ds"])
-        matches, wins = common.deck_matches(entry)
+        matches, wins = common.deck_matches(entry, rank_band)
         total_matches += matches
         total_wins += wins
         for title_id, qty in decoded[board].items():
@@ -151,6 +163,7 @@ def build_adoption(snapshot, archetype=None, board="main"):
         "archetype_slug": (names.get(archetype_id)
                            if archetype_id is not None else None),
         "board": board,
+        "rank_band": rank_band,
         "deck_count": deck_count,
         "total_matches": total_matches,
         "total_wins": total_wins,
@@ -170,7 +183,9 @@ def render_text(report, top, japanese):
     lines.append(
         f"取得 {report['fetched_at']} / {report['event']} / "
         f"期間 {report['period_id']} / デッキランク帯 {report['decks_rank']} / "
-        f"{scope} / {report['board']}")
+        f"{scope} / {report['board']}"
+        + (f" / ランク帯 {RANK_BAND_NAMES[report['rank_band']]}"
+           if report.get("rank_band") else ""))
     lines.append(
         f"対象デッキ {report['deck_count']} 件、試合数合計 "
         f"{report['total_matches']:,}（勝数 {report['total_wins']:,}）")
@@ -210,7 +225,8 @@ def main(argv=None):
                     "デッキ入りスナップショットがありません。"
                     "先に fetch.py --decks で取得してください")
         snapshot = common.load_snapshot(path)
-        report = build_adoption(snapshot, args.archetype, args.board)
+        report = build_adoption(snapshot, args.archetype, args.board,
+                                args.rank_band)
         japanese = load_japanese_names(
             args.card_db,
             [c["name_en"] for c in report["cards"] if c["name_en"]])

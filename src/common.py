@@ -788,9 +788,15 @@ def parse_titles(body, headers, wanted_ids):
     return titles, charset, assumed
 
 
-def deck_matches(entry):
-    """rs（ランク帯別 [試合数, 勝数, 平均秒]）から合計試合数と勝数を返す。"""
+def deck_matches(entry, band=None):
+    """rs（ランク帯別 [試合数, 勝数, 平均秒]）から合計試合数と勝数を返す。
+
+    band 指定時はそのランク帯だけを数える。
+    """
     rs = entry.get("rs") or {}
+    if band is not None:
+        values = rs.get(band)
+        return (values[0], values[1]) if values else (0, 0)
     matches = sum(values[0] for values in rs.values())
     wins = sum(values[1] for values in rs.values())
     return matches, wins

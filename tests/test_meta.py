@@ -1533,3 +1533,61 @@ class DeckstringTerminatorTest(unittest.TestCase):
             812351: 4, 812390: 4, 1055567: 4, 1078560: 3,
             1110912: 4, 1113309: 4,
         })
+
+
+class RankBandTest(unittest.TestCase):
+    def test_platinum_only_filter_and_weight(self):
+        import decks as decks_mod
+        entries = [
+            {"ds": encode_deckstring({648: 20, 100: 4}), "ptg": 304,
+             "rs": {"p": [80, 40, 300], "g": [20, 15, 300]},
+             "ac": [], "cb": 1},
+            {"ds": encode_deckstring({648: 22, 200: 4}), "ptg": 304,
+             "rs": {"g": [50, 30, 300]}, "ac": [], "cb": 1},
+        ]
+        snapshot = {
+            "fetched_at": common.iso(NOW),
+            "query": {"event": "Ladder", "period_id": 775,
+                      "decks_rank": "BRONZE_TO_PLATINUM"},
+            "responses": {
+                "decks": {"_body": json_body(entries)},
+                "titles": {"_body": json_body({"648": "Plains"})},
+            },
+        }
+        report = decks_mod.build_adoption(snapshot, rank_band="p")
+        self.assertEqual(report["deck_count"], 1)
+        self.assertEqual(report["total_matches"], 80)
+        self.assertEqual(report["total_wins"], 40)
+        self.assertEqual(report["rank_band"], "p")
+        with self.assertRaises(FetchError):
+            decks_mod.build_adoption(snapshot, rank_band="b")
+
+
+class RankBandWeightedTest(unittest.TestCase):
+    def test_weighted_adoption_uses_only_band_matches(self):
+        import decks as decks_mod
+        entries = [
+            {"ds": encode_deckstring({648: 20, 100: 4}), "ptg": 304,
+             "rs": {"p": [80, 40, 300], "g": [1000, 900, 300]},
+             "ac": [], "cb": 1},
+            {"ds": encode_deckstring({648: 22}), "ptg": 304,
+             "rs": {"p": [20, 10, 300], "g": [1000, 100, 300]},
+             "ac": [], "cb": 1},
+        ]
+        snapshot = {
+            "fetched_at": common.iso(NOW),
+            "query": {"event": "Ladder", "period_id": 775,
+                      "decks_rank": "BRONZE_TO_PLATINUM"},
+            "responses": {
+                "decks": {"_body": json_body(entries)},
+                "titles": {"_body": json_body(
+                    {"648": "Plains", "100": "Card A"})},
+            },
+        }
+        report = decks_mod.build_adoption(snapshot, rank_band="p")
+        card_a = [c for c in report["cards"]
+                  if c["name_en"] == "Card A"][0]
+        self.assertEqual(card_a["adoption_by_matches_percent"], 80.0)
+        self.assertEqual(card_a["adoption_by_decks_percent"], 50.0)
+        text = decks_mod.render_text(report, 10, {})
+        self.assertIn("ランク帯 Platinum", text)
