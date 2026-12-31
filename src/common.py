@@ -13,6 +13,7 @@ import os
 import socket
 import ssl
 import re
+import select
 import time
 import urllib.parse
 import urllib.request
@@ -76,7 +77,13 @@ def parse_iso(text):
 # --- 通信層（差し替え可能） ---
 
 class _SchemeMismatchError(Exception):
-    """プロキシのスキーム不一致で説明できる接続失敗（フォールバック可）。"""
+    """プロキシのスキーム不一致の根拠がある接続失敗（フォールバック可）。
+
+    根拠になるのは、プロキシとのTLSハンドシェイクのSSLError
+    （証明書検証失敗を除く）と、平文CONNECTへの応答が一切無いままの
+    切断だけである。DNS解決失敗、接続拒否、通常のタイムアウトなど
+    スキームと無関係な障害は含めない。
+    """
 
 
 def _remaining(deadline, clock, url):
@@ -89,31 +96,127 @@ def _remaining(deadline, clock, url):
     return remaining
 
 
+def _recv_some(sock, deadline, clock, url, read_timeout, last_data):
+    """期限と無通信タイムアウトを確認しながら1回分だけ受信する。"""
+    while True:
+        remaining = _remaining(deadline, clock, url)
+        idle_left = read_timeout - (clock() - last_data[0])
+        if idle_left <= 0:
+            raise FetchError(f"読み取りタイムアウト: {url}")
+        wait = min(idle_left, 1.0)
+        if remaining is not None:
+            wait = min(wait, remaining)
+        # SSLSocketのrecvをタイムアウトで中断すると復号済みデータを
+        # 失うことがあるため、待機はselectで行い、recv自体の
+        # タイムアウトは残り時間と無通信上限の小さい方にする
+        pending = sock.pending() if isinstance(sock, ssl.SSLSocket) else 0
+        if not pending:
+            try:
+                ready, _w, _x = select.select([sock], [], [], wait)
+            except (OSError, ValueError, TypeError):
+                ready = [sock]
+            if not ready:
+                continue  # 期限・無通信の確認へ戻る
+        recv_timeout = idle_left
+        if remaining is not None:
+            recv_timeout = min(recv_timeout, remaining)
+        sock.settimeout(recv_timeout)
+        data = sock.recv(65536)
+        if data:
+            last_data[0] = clock()
+        return data
+
+
+def _read_headers(sock, deadline, clock, url, read_timeout):
+    """応答ヘッダーを期限確認しながら読む。
+
+    戻り値は (ステータス, ヘッダー辞書, ヘッダー直後の余りバイト列)。
+    少量ずつデータが届き続けても、絶対期限で中止できる。
+    """
+    buffer = b""
+    last_data = [clock()]
+    while b"\r\n\r\n" not in buffer:
+        if len(buffer) > 65536:
+            raise FetchError(f"応答ヘッダーが大きすぎます: {url}")
+        data = _recv_some(sock, deadline, clock, url, read_timeout, last_data)
+        if not data:
+            raise http.client.RemoteDisconnected(
+                "応答ヘッダーの途中で切断されました")
+        buffer += data
+    head, rest = buffer.split(b"\r\n\r\n", 1)
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status_parts = lines[0].split(" ", 2)
+    if len(status_parts) < 2 or not status_parts[1].isdigit():
+        raise FetchError(f"応答ステータス行を解釈できません: {url}")
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+    return int(status_parts[1]), headers, rest
+
+
+def _decode_chunked(data, url):
+    out = []
+    pos = 0
+    while True:
+        line_end = data.find(b"\r\n", pos)
+        if line_end < 0:
+            raise FetchError(f"chunked応答が途中で終わっています: {url}")
+        size_text = data[pos:line_end].split(b";", 1)[0].strip()
+        try:
+            size = int(size_text, 16)
+        except ValueError:
+            raise FetchError(f"chunked応答のサイズを解釈できません: {url}")
+        pos = line_end + 2
+        if size == 0:
+            return b"".join(out)
+        out.append(data[pos:pos + size])
+        if len(out[-1]) < size:
+            raise FetchError(f"chunked応答が途中で終わっています: {url}")
+        pos += size + 2  # チャンク本体と末尾CRLF
+
+
+def _read_body(sock, headers, prefix, deadline, clock, url, read_timeout):
+    chunks = [prefix]
+    total = len(prefix)
+    last_data = [clock()]
+    length = headers.get("content-length")
+    expected = int(length) if length and length.isdigit() else None
+    while expected is None or total < expected:
+        data = _recv_some(sock, deadline, clock, url, read_timeout, last_data)
+        if not data:
+            break
+        chunks.append(data)
+        total += len(data)
+        if total > MAX_RESPONSE_BYTES:
+            raise FetchError(
+                f"応答本文が上限 {MAX_RESPONSE_BYTES} バイトを超えました: {url}")
+    body = b"".join(chunks)
+    if expected is not None:
+        body = body[:expected]
+    if "chunked" in headers.get("transfer-encoding", "").lower():
+        body = _decode_chunked(body, url)
+    return body
+
+
 def _connect_via_proxy(scheme, proxy_host, proxy_port, target_host,
                        target_port, tunnel_headers, timeout,
                        deadline=None, clock=time.monotonic, url=""):
-    """CONNECTトンネルを確立し、取得先とのTLS接続済み接続を返す。
+    """CONNECTトンネルを確立し、取得先とのTLS接続済みソケットを返す。
 
     scheme はプロキシ自体への接続方式。http なら平文でCONNECTし、
     https ならプロキシとTLSを張ってからCONNECTする。どちらの場合も
     トンネル内では取得先とTLSを張る。GETはまだ送信していない。
-
-    フォールバック可能な失敗は _SchemeMismatchError として送出する。
-    対象は、CONNECT応答を一切受け取る前の失敗だけである。http表記で
-    TLSを要求するプロキシでは平文CONNECTが応答無しに切断される形で
-    しか不一致を検出できず、その時点ではトンネルも取得先への接続も
-    成立していない。CONNECT応答を受けた後（認証失敗を含む）と、
-    取得先とのTLSハンドシェイク中の失敗は対象にしない。
     """
     def stage_timeout():
         remaining = _remaining(deadline, clock, url)
         return timeout if remaining is None else min(timeout, remaining)
 
-    try:
-        sock = socket.create_connection((proxy_host, proxy_port),
-                                        timeout=stage_timeout())
-    except (OSError, http.client.HTTPException) as exc:
-        raise _SchemeMismatchError(str(exc)) from exc
+    # DNS解決失敗・接続拒否・タイムアウトはスキームと無関係なので
+    # フォールバック対象にしない（そのまま伝播させる）
+    sock = socket.create_connection((proxy_host, proxy_port),
+                                    timeout=stage_timeout())
     try:
         context = ssl.create_default_context()
         if scheme == "https":
@@ -122,7 +225,7 @@ def _connect_via_proxy(scheme, proxy_host, proxy_port, target_host,
                 sock = context.wrap_socket(sock, server_hostname=proxy_host)
             except ssl.SSLCertVerificationError:
                 raise
-            except (OSError, http.client.HTTPException) as exc:
+            except ssl.SSLError as exc:
                 raise _SchemeMismatchError(str(exc)) from exc
         lines = [f"CONNECT {target_host}:{target_port} HTTP/1.1",
                  f"Host: {target_host}:{target_port}"]
@@ -130,15 +233,17 @@ def _connect_via_proxy(scheme, proxy_host, proxy_port, target_host,
         sock.settimeout(stage_timeout())
         try:
             sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
-            response = http.client.HTTPResponse(sock)
-            response.begin()
-        except (OSError, http.client.HTTPException) as exc:
-            # 応答を一切受け取っていない失敗だけがスキーム不一致の候補
+            status, _headers, rest = _read_headers(
+                sock, deadline, clock, url, timeout)
+        except (http.client.RemoteDisconnected, ConnectionResetError,
+                BrokenPipeError) as exc:
+            # 応答が一切無い切断は、TLSを要求するプロキシへ平文で
+            # 話しかけた場合の現れ方であり、不一致の根拠になる
             raise _SchemeMismatchError(str(exc)) from exc
-        status = response.status
-        response.close()
         if status != 200:
             raise OSError(f"Tunnel connection failed: {status}")
+        if rest:
+            raise FetchError(f"CONNECT応答の後に余分なデータがあります: {url}")
         sock.settimeout(stage_timeout())
         sock = context.wrap_socket(sock, server_hostname=target_host)
     except Exception:
@@ -147,29 +252,15 @@ def _connect_via_proxy(scheme, proxy_host, proxy_port, target_host,
         except OSError:
             pass
         raise
-    conn = http.client.HTTPConnection(target_host, target_port,
-                                      timeout=timeout)
-    conn.sock = sock
-    return conn
+    return sock
 
 
-def _open_connection(url, headers, connect_timeout, read_timeout,
-                     deadline=None, clock=time.monotonic):
-    """接続して応答ヘッダーまで読む。戻り値は (接続, 応答)。
-
-    プロキシ方式のフォールバックは、CONNECT応答を受け取る前の
-    スキーム不一致で説明できる失敗だけに限る。認証失敗と証明書
-    検証失敗、取得先TLSの失敗、GET送信後の失敗では再試行しない。
-    全段階で絶対期限を確認し、タイムアウトを残り時間以下にする。
-    """
+def _open_socket(url, connect_timeout, deadline, clock):
+    """取得先とのTLS接続済みソケットを返す（GET未送信）。"""
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https":
         raise FetchError(f"https以外のURLは取得しません: {url}")
-    path = parts.path or "/"
-    if parts.query:
-        path += "?" + parts.query
     proxy = urllib.request.getproxies().get("https")
-    conn = None
     if proxy and not urllib.request.proxy_bypass(parts.hostname):
         proxy_parts = urllib.parse.urlsplit(proxy)
         if proxy_parts.scheme not in ("http", "https") \
@@ -193,13 +284,12 @@ def _open_connection(url, headers, connect_timeout, read_timeout,
             attempt_timeout = (connect_timeout if remaining is None
                                else min(connect_timeout, remaining))
             try:
-                conn = _connect_via_proxy(
+                return _connect_via_proxy(
                     scheme, proxy_parts.hostname,
                     proxy_parts.port or default_port,
                     parts.hostname, parts.port or 443,
                     tunnel_headers, attempt_timeout,
                     deadline=deadline, clock=clock, url=url)
-                break
             except _SchemeMismatchError as exc:
                 last_error = exc
             except FetchError:
@@ -207,39 +297,17 @@ def _open_connection(url, headers, connect_timeout, read_timeout,
             except (OSError, http.client.HTTPException) as exc:
                 raise FetchError(
                     f"通信に失敗しました: {url} ({exc})") from exc
-        if conn is None:
-            raise FetchError(f"通信に失敗しました: {url} ({last_error})")
-    else:
-        remaining = _remaining(deadline, clock, url)
-        conn = http.client.HTTPSConnection(
-            parts.hostname, parts.port or 443,
-            timeout=(connect_timeout if remaining is None
-                     else min(connect_timeout, remaining)))
-        try:
-            conn.connect()
-        except (OSError, http.client.HTTPException) as exc:
-            conn.close()
-            raise FetchError(f"通信に失敗しました: {url} ({exc})") from exc
+        raise FetchError(f"通信に失敗しました: {url} ({last_error})")
+    remaining = _remaining(deadline, clock, url)
+    timeout = (connect_timeout if remaining is None
+               else min(connect_timeout, remaining))
     try:
-        remaining = _remaining(deadline, clock, url)
-        if conn.sock is not None:
-            conn.sock.settimeout(
-                read_timeout if remaining is None
-                else min(read_timeout, remaining))
-        conn.request("GET", path, headers=headers)
-        remaining = _remaining(deadline, clock, url)
-        if conn.sock is not None:
-            conn.sock.settimeout(
-                read_timeout if remaining is None
-                else min(read_timeout, remaining))
-        resp = conn.getresponse()
-        _remaining(deadline, clock, url)
-        return conn, resp
-    except FetchError:
-        conn.close()
-        raise
+        sock = socket.create_connection((parts.hostname, parts.port or 443),
+                                        timeout=timeout)
+        sock.settimeout(timeout)
+        return ssl.create_default_context().wrap_socket(
+            sock, server_hostname=parts.hostname)
     except (OSError, http.client.HTTPException) as exc:
-        conn.close()
         raise FetchError(f"通信に失敗しました: {url} ({exc})") from exc
 
 
@@ -250,41 +318,37 @@ def http_transport(url, headers, connect_timeout=CONNECT_TIMEOUT,
 
     ヘッダー名は小文字化する。本文は上限を超えたら打ち切って失敗にする。
     プロキシは環境変数に従い、プロキシURLのスキームで接続方式を切り替える。
-    deadline（clockと同じ単調時計の絶対期限）があれば、本文読み込み中も
-    確認して到達時点で中止する。
+    deadline（clockと同じ単調時計の絶対期限）があれば、接続・CONNECT・
+    応答ヘッダー・本文の各段階で確認し、到達時点で中止する。
+    TLSハンドシェイク中だけは処理中に期限を再確認できないため、
+    開始前に残り時間以下へタイムアウトを制限し、終了後に再確認する。
     """
-    conn, resp = _open_connection(url, headers, connect_timeout,
-                                  read_timeout, deadline=deadline,
-                                  clock=clock)
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    sock = _open_socket(url, connect_timeout, deadline, clock)
     try:
-        chunks = []
-        total = 0
-        while True:
-            if deadline is not None:
-                remaining = deadline - clock()
-                if remaining <= 0:
-                    raise FetchError(
-                        "全体上限（10分）に達したため本文の読み込みを"
-                        f"中止します: {url}")
-                if conn.sock is not None:
-                    conn.sock.settimeout(min(read_timeout, remaining))
-            # read1は最大1回の生読み込みで戻るため、少量ずつ届く
-            # 応答でも期限確認へ戻れる
-            chunk = resp.read1(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_RESPONSE_BYTES:
-                raise FetchError(
-                    f"応答本文が上限 {MAX_RESPONSE_BYTES} バイトを超えました: {url}"
-                )
-            chunks.append(chunk)
-        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-        return resp.status, resp_headers, b"".join(chunks)
+        _remaining(deadline, clock, url)
+        lines = [f"GET {path} HTTP/1.1", f"Host: {parts.hostname}",
+                 "Connection: close"]
+        lines += [f"{k}: {v}" for k, v in headers.items()]
+        remaining = _remaining(deadline, clock, url)
+        sock.settimeout(read_timeout if remaining is None
+                        else min(read_timeout, remaining))
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+        status, resp_headers, rest = _read_headers(
+            sock, deadline, clock, url, read_timeout)
+        body = _read_body(sock, resp_headers, rest, deadline, clock, url,
+                          read_timeout)
+        _remaining(deadline, clock, url)
+        return status, resp_headers, body
+    except FetchError:
+        raise
     except (OSError, http.client.HTTPException) as exc:
         raise FetchError(f"通信に失敗しました: {url} ({exc})") from exc
     finally:
-        conn.close()
+        sock.close()
 
 
 def parse_retry_after(value, now=None):

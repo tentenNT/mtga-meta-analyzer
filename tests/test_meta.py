@@ -318,32 +318,33 @@ class ReviewFixTest(unittest.TestCase):
 
 
 def fake_proxy_conn(request_error=None):
-    class FakeResponse:
-        status = 200
+    """GETへ200応答を返すソケット代用品。"""
+    response = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: 2\r\n\r\n[]")
 
-        def read1(self, _size):
-            return b""
-
-        def getheaders(self):
-            return [("Content-Type", "application/json")]
-
-    class FakeConn:
+    class FakeSock:
         def __init__(self):
-            self.sock = None
             self.requests = 0
+            self.sent = b""
+            self._response = response
 
-        def request(self, method, path, headers=None):
+        def sendall(self, data):
             self.requests += 1
+            self.sent += data
             if request_error:
                 raise request_error
 
-        def getresponse(self):
-            return FakeResponse()
+        def recv(self, _size):
+            data, self._response = self._response, b""
+            return data
+
+        def settimeout(self, _t):
+            pass
 
         def close(self):
             pass
 
-    return FakeConn()
+    return FakeSock()
 
 
 class ProxyAndDeadlineTest(unittest.TestCase):
@@ -447,46 +448,92 @@ class ProxyAndDeadlineTest(unittest.TestCase):
         self.assertEqual(calls, ["http"])
 
     def test_slow_body_aborted_at_deadline(self):
-        import http.client
         from unittest import mock
         clock = [0.0]
         reads = [0]
+        header = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"
 
-        class SlowResponse:
-            status = 200
+        class SlowSock:
+            def __init__(self):
+                self._header = header
 
-            def read1(self, _size):
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
                 reads[0] += 1
                 clock[0] += 100  # 読み取り間隔はタイムアウト未満でも進む
+                if self._header:
+                    data, self._header = self._header, b""
+                    return data
                 return b"x"
 
-            def getheaders(self):
-                return []
-
-        class FakeConn:
-            def __init__(self, host, port, timeout=None):
-                self.sock = None
-
-            def connect(self):
+            def settimeout(self, _t):
                 pass
-
-            def request(self, method, path, headers=None):
-                pass
-
-            def getresponse(self):
-                return SlowResponse()
 
             def close(self):
                 pass
 
-        with mock.patch.object(common.urllib.request, "getproxies",
-                               return_value={}), \
-                mock.patch.object(http.client, "HTTPSConnection", FakeConn):
+        with mock.patch.object(common, "_open_socket",
+                               return_value=SlowSock()):
             with self.assertRaises(FetchError):
                 common.http_transport(
                     "https://api.example.invalid/x", {},
                     deadline=600.0, clock=lambda: clock[0])
-        self.assertLessEqual(reads[0], 7)  # 期限到達で読み込みが止まる
+        self.assertLessEqual(reads[0], 8)  # 期限到達で読み込みが止まる
+
+    def test_header_slow_drip_aborted_at_deadline(self):
+        from unittest import mock
+        clock = [0.0]
+
+        class DripSock:
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                clock[0] += 100
+                return b"X"  # ヘッダーが少量ずつ届き続ける
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common, "_open_socket",
+                               return_value=DripSock()):
+            with self.assertRaises(FetchError):
+                common.http_transport(
+                    "https://api.example.invalid/x", {},
+                    deadline=600.0, clock=lambda: clock[0])
+
+    def test_chunked_body_decoded(self):
+        from unittest import mock
+        response = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                    b"\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
+
+        class ChunkSock:
+            def __init__(self):
+                self._data = response
+
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                data, self._data = self._data, b""
+                return data
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common, "_open_socket",
+                               return_value=ChunkSock()):
+            status, _h, body = common.http_transport(
+                "https://api.example.invalid/x", {})
+        self.assertEqual((status, body), (200, b"abcde"))
 
     def test_deadline_caps_timeouts_and_stops(self):
         clock = [0.0]
@@ -612,3 +659,36 @@ class DeadlineStagesTest(unittest.TestCase):
                 if not chunk:
                     break
         self.assertGreater(reads, 0)
+
+
+class FallbackDistinctionTest(unittest.TestCase):
+    def run_with_connect_error(self, error):
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append(scheme)
+            raise error
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        return calls
+
+    def test_dns_failure_no_fallback(self):
+        import socket
+        calls = self.run_with_connect_error(socket.gaierror("dns"))
+        self.assertEqual(calls, ["http"])
+
+    def test_connection_refused_no_fallback(self):
+        calls = self.run_with_connect_error(ConnectionRefusedError("refused"))
+        self.assertEqual(calls, ["http"])
+
+    def test_timeout_no_fallback(self):
+        calls = self.run_with_connect_error(TimeoutError("timeout"))
+        self.assertEqual(calls, ["http"])
