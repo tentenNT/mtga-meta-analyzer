@@ -692,3 +692,36 @@ class FallbackDistinctionTest(unittest.TestCase):
     def test_timeout_no_fallback(self):
         calls = self.run_with_connect_error(TimeoutError("timeout"))
         self.assertEqual(calls, ["http"])
+
+
+class FallbackDirectionTest(unittest.TestCase):
+    def run_https_proxy(self, error):
+        import ssl
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append((scheme, kwargs.get("url"), args))
+            raise error
+
+        with mock.patch.object(
+                common.urllib.request, "getproxies",
+                return_value={"https": "https://user:pass@proxy:8443"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        return calls
+
+    def test_https_tls_error_no_downgrade(self):
+        import ssl
+        calls = self.run_https_proxy(ssl.SSLError("handshake failed"))
+        self.assertEqual([c[0] for c in calls], ["https"])
+
+    def test_https_cert_error_no_downgrade(self):
+        import ssl
+        calls = self.run_https_proxy(
+            ssl.SSLCertVerificationError("cert verify failed"))
+        self.assertEqual([c[0] for c in calls], ["https"])

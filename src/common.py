@@ -79,10 +79,11 @@ def parse_iso(text):
 class _SchemeMismatchError(Exception):
     """プロキシのスキーム不一致の根拠がある接続失敗（フォールバック可）。
 
-    根拠になるのは、プロキシとのTLSハンドシェイクのSSLError
-    （証明書検証失敗を除く）と、平文CONNECTへの応答が一切無いままの
-    切断だけである。DNS解決失敗、接続拒否、通常のタイムアウトなど
-    スキームと無関係な障害は含めない。
+    根拠になるのは、平文CONNECTへの応答が一切無いままの切断だけである。
+    フォールバックは http から https への方向だけを許し、https から
+    http への降格はしない（認証情報を平文で送らないため）。
+    DNS解決失敗、接続拒否、通常のタイムアウト、TLSハンドシェイク
+    失敗などは含めない。
     """
 
 
@@ -223,10 +224,9 @@ def _connect_via_proxy(scheme, proxy_host, proxy_port, target_host,
             sock.settimeout(stage_timeout())
             try:
                 sock = context.wrap_socket(sock, server_hostname=proxy_host)
-            except ssl.SSLCertVerificationError:
+            except ssl.SSLError:
+                # TLS失敗を理由に平文へ降格させない
                 raise
-            except ssl.SSLError as exc:
-                raise _SchemeMismatchError(str(exc)) from exc
         lines = [f"CONNECT {target_host}:{target_port} HTTP/1.1",
                  f"Host: {target_host}:{target_port}"]
         lines += [f"{k}: {v}" for k, v in tunnel_headers.items()]
@@ -276,8 +276,10 @@ def _open_socket(url, connect_timeout, deadline, clock):
                 credentials += ":" + urllib.parse.unquote(proxy_parts.password)
             tunnel_headers["Proxy-Authorization"] = "Basic " + base64.b64encode(
                 credentials.encode()).decode("ascii")
-        schemes = [proxy_parts.scheme,
-                   "https" if proxy_parts.scheme == "http" else "http"]
+        # フォールバックは http -> https の方向だけ。https表記では
+        # TLS失敗時に平文へ降格させず、そのまま停止する
+        schemes = (["http", "https"] if proxy_parts.scheme == "http"
+                   else ["https"])
         last_error = None
         for scheme in schemes:
             remaining = _remaining(deadline, clock, url)
