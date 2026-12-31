@@ -1,7 +1,9 @@
 """明示取得してスナップショットを保存する。
 
-範囲は Bo1（Ladder）／Bo3（Traditional_Ladder）・全ランクの
-アーキタイプ集計で、メタ期間は現在期間を既定とし期間ID指定もできる。
+無料範囲は Bo1（Ladder）・全ランクのアーキタイプ集計で、
+メタ期間は現在期間を既定とし期間ID指定もできる。
+Bo3（Traditional_Ladder）の集計は情報源のプレミアム限定のため、
+無料経路では取得せず、理由を表示して止める。
 """
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ def build_parser():
         description="環境データを取得してスナップショットへ保存する")
     parser.add_argument("--event", default="Ladder",
                         choices=list(common.EVENTS),
-                        help="イベント（Ladder=Bo1、Traditional_Ladder=Bo3）")
+                        help="イベント（Ladder=Bo1。Traditional_Ladder=Bo3はプレミアム限定のため取得不可）")
     parser.add_argument("--period", type=int, default=None,
                         help="メタ期間ID（省略時は現在期間）")
     parser.add_argument("--rank", default="ALL", choices=["ALL"],
@@ -36,9 +38,27 @@ def build_parser():
     return parser
 
 
-def fetch_snapshot(args, fetcher=None, now=None):
-    """取得して保存し、(保存先パス, 再利用かどうか) を返す。"""
+ROUTE_LABELS = {
+    "meta_periods": "メタ期間一覧",
+    "archetypes": "アーキタイプ集計",
+    "sitemap": "アーキタイプ名対応",
+}
+
+
+def fetch_snapshot(args, fetcher=None, now=None, progress=None):
+    """取得して保存し、(保存先パス, 再利用かどうか) を返す。
+
+    progress があれば進捗文字列を渡す（表示先は呼び出し側が決める）。
+    Bo3集計はプレミアム限定のため、通信も保存先作成もせずに止める。
+    """
+    if args.event in common.PREMIUM_ONLY_EVENTS:
+        raise FetchError(
+            "Bo3（Traditional_Ladder）のアーキタイプ集計は"
+            "情報源のプレミアム限定のため、無料経路では取得できません。"
+            "取得は行っていません。Bo1は --event Ladder で取得できます"
+        )
     fetcher = fetcher or common.Fetcher()
+    previous_progress = fetcher.progress
     now = now or common.utcnow()
     data_dir = Path(args.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -54,6 +74,11 @@ def fetch_snapshot(args, fetcher=None, now=None):
     state = common.load_state(data_dir)
     period_id = args.period
     made_request = False
+    # 差し替えはロック取得後の本処理直前に行い、復元は finally で
+    # 必ず行う。事前処理（保存先作成・ロック取得）で失敗した場合は
+    # 差し替え自体が起きないため、元の進捗コールバックが残る。
+    if progress is not None:
+        fetcher.progress = progress
     try:
         reason = common.check_cooldown(
             state, args.event, period_id, args.rank, False, now)
@@ -73,7 +98,7 @@ def fetch_snapshot(args, fetcher=None, now=None):
         def get_route(route, url, params):
             nonlocal made_request
             made_request = True
-            status, headers, body = fetcher.get(url)
+            status, headers, body = fetcher.get(url, label=ROUTE_LABELS[route])
             requests[route] = {
                 "endpoint": url.split("?")[0],
                 "query_params": params,
@@ -95,6 +120,8 @@ def fetch_snapshot(args, fetcher=None, now=None):
             recent = common.find_recent_snapshot(
                 data_dir, args.event, period_id, args.rank, False, now)
             if recent is not None:
+                fetcher.report_progress(
+                    "6時間以内のスナップショットを再利用します")
                 state["last_request_at"] = common.iso(now)
                 common.save_state(data_dir, state)
                 return recent, True
@@ -146,13 +173,15 @@ def fetch_snapshot(args, fetcher=None, now=None):
         common.save_state(data_dir, state)
         raise
     finally:
+        fetcher.progress = previous_progress
         lock_path.unlink(missing_ok=True)
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
-        path, reused = fetch_snapshot(args)
+        path, reused = fetch_snapshot(
+            args, progress=lambda message: print(message, file=sys.stderr))
     except FetchError as exc:
         print(f"取得を止めました: {exc}", file=sys.stderr)
         return 1
