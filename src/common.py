@@ -679,9 +679,7 @@ class _VarintReader:
         self.i += 1
         return value
 
-    def varint(self, soft=False):
-        if soft and self.i >= len(self.buf):
-            return 0
+    def varint(self):
         result = 0
         shift = 0
         while True:
@@ -756,7 +754,7 @@ def decode_deckstring(ds):
                 f"deckstring: 未知の機構タグです（{mechanism}）")
     sections = {1: {}, 2: {}, 3: {}}
     while True:
-        section = reader.varint(soft=True)
+        section = reader.varint()  # 終端0を実際に読む。尽きていればエラー
         if section == 0:
             break
         board = _read_board(reader)

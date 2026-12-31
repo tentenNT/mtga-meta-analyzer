@@ -1500,3 +1500,36 @@ class AdoptionTest(unittest.TestCase):
             self.assertEqual(report["deck_count"], 1)
             with self.assertRaises(FetchError):
                 decks_mod.build_adoption(snapshot, "no-such-archetype")
+
+
+class DeckstringTerminatorTest(unittest.TestCase):
+    def test_missing_terminator_is_error(self):
+        ds = encode_deckstring({648: 21, 40935: 4})
+        raw = base64.urlsafe_b64decode(ds + "=" * (-len(ds) % 4))
+        self.assertEqual(raw[-1], 0)
+        truncated = base64.urlsafe_b64encode(raw[:-1]).decode().rstrip("=")
+        with self.assertRaises(FetchError):
+            common.decode_deckstring(truncated)
+
+    def test_truncated_mid_board_is_error(self):
+        ds = encode_deckstring({648: 21, 40935: 4, 810978: 3})
+        raw = base64.urlsafe_b64decode(ds + "=" * (-len(ds) % 4))
+        for cut in range(5, len(raw)):
+            truncated = base64.urlsafe_b64encode(
+                raw[:cut]).decode().rstrip("=")
+            with self.assertRaises(FetchError, msg=f"cut={cut}"):
+                common.decode_deckstring(truncated)
+
+    def test_real_sample_fixed(self):
+        # 2026-12-31に取得した実データ1件（Mono White Auras）。
+        # 期待値は情報源のデッキページ表示と突き合わせて確認した。
+        ds = "AAQAAQAAAaDqQQnnvwL7_y66Ch8EJ-nrDrGwA90SARWIBQA"
+        decoded = common.decode_deckstring(ds)
+        self.assertEqual(decoded["commanders"], [])
+        self.assertEqual(decoded["companions"], [])
+        self.assertEqual(decoded["side"], {})
+        self.assertEqual(decoded["main"], {
+            648: 21, 40935: 4, 810978: 4, 812316: 4, 812347: 4,
+            812351: 4, 812390: 4, 1055567: 4, 1078560: 3,
+            1110912: 4, 1113309: 4,
+        })
