@@ -22,7 +22,9 @@ CAUTION = (
     "注意: 期間途中のスナップショットと終了後のスナップショットでは"
     "母集団や試合数が異なるため、取得タイミングの違いを踏まえて読むこと。"
     "使用率は取得できたアーキタイプ内での割合であり、"
-    "勝率は丸め済みパーセント表示同士の差（パーセントポイント）である。"
+    "勝率は丸め済みパーセント表示同士の差（パーセントポイント）であり、"
+    "各期間の区間は勝数候補全体を覆う近似区間である"
+    "（勝率差自体の信頼区間ではない）。"
     "試合数1,000未満のアーキタイプは「参考」と表示する"
 )
 
@@ -116,6 +118,10 @@ def build_comparison(old_snapshot, new_snapshot):
             "winrate_delta_points": (
                 after["winrate_percent"] - before["winrate_percent"]
                 if before and after else None),
+            "old_approx_interval_percent": (
+                before["approx_interval_percent"] if before else None),
+            "new_approx_interval_percent": (
+                after["approx_interval_percent"] if after else None),
             "reference_only": bool(
                 (before and before["reference_only"])
                 or (after and after["reference_only"])),
@@ -161,6 +167,12 @@ def _delta(value):
     return f"{value:+.2f}" if value is not None else "-"
 
 
+def _interval(value):
+    if value is None:
+        return "-"
+    return f"{value[0]:.1f}-{value[1]:.1f}%"
+
+
 def _matches(value):
     return f"{value:,}" if value is not None else "-"
 
@@ -180,7 +192,8 @@ def render_text(comparison, top):
     lines += [
         "",
         f"{'アーキタイプ':<28} {'状態':<4} {'旧使用率':>8} {'新使用率':>8} "
-        f"{'差(pt)':>7} {'旧勝率':>8} {'新勝率':>8} {'差(pt)':>7} "
+        f"{'差(pt)':>7} {'旧勝率':>8} {'旧近似区間':>15} {'新勝率':>8} "
+        f"{'新近似区間':>15} {'差(pt)':>7} "
         f"{'旧試合数':>9} {'新試合数':>9}",
     ]
     for row in comparison["rows"][:top]:
@@ -191,7 +204,9 @@ def render_text(comparison, top):
             f"{_percent(row['new_usage_percent']):>8} "
             f"{_delta(row['usage_delta_points']):>7} "
             f"{_percent(row['old_winrate_percent']):>8} "
+            f"{_interval(row['old_approx_interval_percent']):>15} "
             f"{_percent(row['new_winrate_percent']):>8} "
+            f"{_interval(row['new_approx_interval_percent']):>15} "
             f"{_delta(row['winrate_delta_points']):>7} "
             f"{_matches(row['old_matches']):>9} "
             f"{_matches(row['new_matches']):>9}{mark}"

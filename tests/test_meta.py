@@ -1295,3 +1295,46 @@ class CompareGuardTest(unittest.TestCase):
             row = next(r for r in result["rows"]
                        if r["archetype_id"] == 176)
             self.assertEqual(row["name"], "Azorius Control")
+
+
+class CompareIntervalTest(unittest.TestCase):
+    def test_intervals_in_rows_and_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = make_snapshot(
+                tmp, archetypes=[arch(176, 8000, 50.0),
+                                 arch(555, 2000, 40.0)])
+            new_path = make_snapshot(
+                tmp, archetypes=[arch(176, 8000, 55.0),
+                                 arch(777, 2000, 60.0)])
+            result = compare_mod.build_comparison(
+                common.load_snapshot(old_path),
+                common.load_snapshot(new_path))
+            by_id = {r["archetype_id"]: r for r in result["rows"]}
+            for side in ("old_approx_interval_percent",
+                         "new_approx_interval_percent"):
+                interval = by_id[176][side]
+                self.assertIsNotNone(interval)
+                self.assertLess(interval[0], interval[1])
+            self.assertIsNone(by_id[777]["old_approx_interval_percent"])
+            self.assertIsNotNone(by_id[777]["new_approx_interval_percent"])
+            self.assertIsNone(by_id[555]["new_approx_interval_percent"])
+            text = compare_mod.render_text(result, 20)
+            self.assertIn("旧近似区間", text)
+            self.assertIn("新近似区間", text)
+            self.assertIn("近似区間である", text)
+
+    def test_duplicate_archetype_id_is_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dup_path = make_snapshot(
+                tmp, archetypes=[arch(176, 8000, 50.0),
+                                 arch(176, 2000, 40.0)])
+            ok_path = make_snapshot(tmp)
+            with self.assertRaises(FetchError) as ctx:
+                compare_mod.build_comparison(
+                    common.load_snapshot(dup_path),
+                    common.load_snapshot(ok_path))
+            self.assertIn("重複", str(ctx.exception))
+            self.assertIn("176", str(ctx.exception))
+            with self.assertRaises(FetchError):
+                common.validate_archetypes(
+                    [arch(1, 100, 50.0), arch(1, 100, 50.0)])

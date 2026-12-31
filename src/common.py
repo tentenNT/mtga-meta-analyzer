@@ -595,6 +595,12 @@ def validate_archetypes(data):
         if not isinstance(avg, (int, float, Decimal)) or isinstance(avg, bool) \
                 or not math.isfinite(float(avg)) or avg < 0:
             raise FetchError("archetypes: avg_seconds が0以上の数値ではありません")
+    ids = [item["primary_tag_group_id"] for item in data]
+    duplicates = sorted({i for i in ids if ids.count(i) > 1})
+    if duplicates:
+        raise FetchError(
+            "archetypes: アーキタイプIDが重複しています"
+            f"（{', '.join(str(i) for i in duplicates)}）")
     if sum(item["stats"]["all"]["total_matches"] for item in data) == 0:
         raise FetchError("archetypes: 総試合数が0のため部分応答として扱います")
     return data
