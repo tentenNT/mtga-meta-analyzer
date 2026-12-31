@@ -866,3 +866,71 @@ class PartialConnectResponseTest(unittest.TestCase):
         with self.assertRaises(FetchError):
             self.connect_with_response(
                 b"HTTP/1.1 200 OK\r\nProxy-Agent: x")
+
+
+class Bo3AndPeriodTest(unittest.TestCase):
+    def fetch_ok(self, tmp, **overrides):
+        transport = FakeTransport([
+            ok(json_body(PERIODS)), ok(json_body(ARCHETYPES)),
+            ok(SITEMAP, "text/xml")])
+        fetcher, _s = make_fetcher(transport)
+        path, reused = fetch_mod.fetch_snapshot(
+            fetch_args(tmp, **overrides), fetcher=fetcher, now=NOW)
+        return path, reused, transport
+
+    def test_bo3_current_period(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, reused, transport = self.fetch_ok(
+                tmp, event="Traditional_Ladder")
+            self.assertFalse(reused)
+            self.assertIn("Traditional_Ladder_776", path.name)
+            self.assertIn("MetaPeriodId=776", transport.calls[1])
+            snap = common.load_snapshot(path)
+            self.assertEqual(snap["query"]["event"], "Traditional_Ladder")
+            self.assertEqual(snap["query"]["period_id"], 776)
+
+    def test_bo3_explicit_period(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _r, _t = self.fetch_ok(
+                tmp, event="Traditional_Ladder", period=776)
+            self.assertIn("Traditional_Ladder_776", path.name)
+
+    def test_period_event_mismatch_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([ok(json_body(PERIODS))])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp, event="Traditional_Ladder", period=775),
+                    fetcher=fetcher, now=NOW)
+            self.assertEqual(len(transport.calls), 1)
+
+    def test_unknown_period_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([ok(json_body(PERIODS))])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp, period=99999), fetcher=fetcher, now=NOW)
+
+    def test_report_filters_by_event_and_period(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bo1, _r, _t = self.fetch_ok(tmp)
+            bo3, _r, _t = self.fetch_ok(tmp, event="Traditional_Ladder")
+            found = common.latest_snapshot(
+                tmp, event="Traditional_Ladder", period_id=776)
+            self.assertEqual(found, bo3)
+            self.assertIsNone(common.latest_snapshot(
+                tmp, event="Traditional_Ladder", period_id=775))
+            self.assertEqual(
+                common.latest_snapshot(tmp, event="Ladder"), bo1)
+
+    def test_report_rejects_mismatched_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bo1, _r, _t = self.fetch_ok(tmp)
+            code = report_mod.main(
+                ["--snapshot", str(bo1), "--event", "Traditional_Ladder"])
+            self.assertEqual(code, 1)
+            code = report_mod.main(
+                ["--snapshot", str(bo1), "--period", "776"])
+            self.assertEqual(code, 1)

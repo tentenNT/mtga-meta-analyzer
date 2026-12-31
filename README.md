@@ -3,17 +3,21 @@
 MTG Arenaのスタンダード環境（アーキタイプの使用率、勝率、デッキ構成）を
 解析する道具。仕様は [SPEC.md](SPEC.md) を参照。
 
-現在の実装範囲は、Bo1（Ladder）・全ランク・現在メタ期間の
-アーキタイプ集計の取得と一覧表示まで。現時点では実行時依存ライブラリはなし（Python標準ライブラリのみ）で動く（依存は `pyproject.toml` で管理する）。
+現在の実装範囲は、Bo1（Ladder）／Bo3（Traditional_Ladder）・全ランクの
+アーキタイプ集計の取得と一覧表示まで。メタ期間は現在期間を既定とし、
+期間IDの指定もできる。現時点では実行時依存ライブラリはなし（Python標準ライブラリのみ）で動く（依存は `pyproject.toml` で管理する）。
 
 ## 使い方
 
 ```bash
 # 取得してスナップショットへ保存する（同じ条件では6時間間隔）
 python3 src/fetch.py
+python3 src/fetch.py --event Traditional_Ladder
+python3 src/fetch.py --event Traditional_Ladder --period 776
 
 # 最新スナップショットからアーキタイプ一覧を出す（通信しない）
 python3 src/report.py --top 20
+python3 src/report.py --event Traditional_Ladder --period 776
 python3 src/report.py --json
 ```
 

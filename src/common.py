@@ -26,6 +26,7 @@ from pathlib import Path
 
 TOOL_NAME = "mtga-meta-analyzer"
 TOOL_VERSION = "0.1.0"
+EVENTS = ("Ladder", "Traditional_Ladder")
 
 META_PERIODS_URL = "https://api.mtga.untapped.gg/api/v1/meta-periods/active"
 ARCHETYPES_URL = (
@@ -745,7 +746,7 @@ def load_snapshot(path):
     return snap
 
 
-def latest_snapshot(data_dir, event=None, rank=None):
+def latest_snapshot(data_dir, event=None, rank=None, period_id=None):
     snap_dir = Path(data_dir) / "snapshots"
     if not snap_dir.exists():
         return None
@@ -759,6 +760,8 @@ def latest_snapshot(data_dir, event=None, rank=None):
         if event and query.get("event") != event:
             continue
         if rank and query.get("rank") != rank:
+            continue
+        if period_id is not None and query.get("period_id") != period_id:
             continue
         fetched_at = parse_iso(snap["fetched_at"])
         if best is None or fetched_at > best[0]:
