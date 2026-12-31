@@ -14,6 +14,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import common
+import compare as compare_mod
 import fetch as fetch_mod
 import report as report_mod
 from common import FetchError
@@ -1120,3 +1121,220 @@ class ProgressRestoreTest(unittest.TestCase):
                     now=NOW + timedelta(hours=7),
                     progress=lambda _m: None)
             self.assertIs(fetcher2.progress, original)
+
+
+def make_snapshot(tmp, *, period_id=775, event="Ladder", rank="ALL",
+                  fetched_at=NOW, archetypes=None,
+                  period_start="2026-11-10T16:00:00+00:00"):
+    snapshot = {
+        "fetched_at": common.iso(fetched_at),
+        "tool_version": common.TOOL_VERSION,
+        "query": {"event": event, "period_id": period_id,
+                  "period_start_ts": period_start, "rank": rank,
+                  "decks": False, "routes": ["archetypes", "sitemap"]},
+        "requests": {},
+        "responses": {
+            "archetypes": common.make_response_record(
+                200, {"content-type": "application/json"},
+                json_body(archetypes if archetypes is not None else ARCHETYPES),
+                "utf-8", True),
+            "sitemap": common.make_response_record(
+                200, {"content-type": "text/xml"}, SITEMAP, "utf-8", True),
+        },
+    }
+    return common.save_snapshot(tmp, snapshot)
+
+
+def arch(aid, matches, winrate):
+    return {"primary_tag_group_id": aid, "stats": {"all": {
+        "avg_seconds": 300, "total_matches": matches, "winrate": winrate}}}
+
+
+class CompareTest(unittest.TestCase):
+    def compare(self, tmp, old_kw=None, new_kw=None):
+        old_path = make_snapshot(tmp, **(old_kw or {}))
+        new_path = make_snapshot(tmp, **(new_kw or {}))
+        return compare_mod.build_comparison(
+            common.load_snapshot(old_path), common.load_snapshot(new_path))
+
+    def test_deltas_and_meta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.compare(
+                tmp,
+                old_kw={"archetypes": [arch(176, 8000, 50.0),
+                                       arch(999, 2000, 40.0)]},
+                new_kw={"period_id": 800,
+                        "period_start": "2026-12-20T16:00:00+00:00",
+                        "fetched_at": NOW + timedelta(days=5),
+                        "archetypes": [arch(176, 6000, 55.0),
+                                       arch(999, 4000, 45.0)]})
+            self.assertEqual(result["old"]["total_matches"], 10000)
+            self.assertEqual(result["new"]["total_matches"], 10000)
+            self.assertAlmostEqual(result["new"]["elapsed_days"], 15.5,
+                                   places=1)
+            row = result["rows"][0]
+            self.assertEqual(row["archetype_id"], 176)
+            self.assertEqual(row["status"], "continuing")
+            self.assertAlmostEqual(row["usage_delta_points"], -20.0)
+            self.assertAlmostEqual(row["winrate_delta_points"], 5.0)
+            self.assertIn("取得タイミング", result["caution"])
+
+    def test_new_and_gone_have_no_delta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.compare(
+                tmp,
+                old_kw={"archetypes": [arch(176, 9000, 50.0),
+                                       arch(555, 1000, 50.0)]},
+                new_kw={"archetypes": [arch(176, 9000, 50.0),
+                                       arch(777, 1000, 60.0)]})
+            by_id = {r["archetype_id"]: r for r in result["rows"]}
+            self.assertEqual(by_id[777]["status"], "new")
+            self.assertIsNone(by_id[777]["old_usage_percent"])
+            self.assertIsNone(by_id[777]["usage_delta_points"])
+            self.assertEqual(by_id[555]["status"], "gone")
+            self.assertIsNone(by_id[555]["new_winrate_percent"])
+            self.assertIsNone(by_id[555]["winrate_delta_points"])
+            self.assertEqual(result["rows"][-1]["archetype_id"], 555)
+
+    def test_event_and_rank_mismatch_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FetchError):
+                self.compare(tmp, new_kw={"event": "Traditional_Ladder",
+                                          "period_id": 776})
+            with self.assertRaises(FetchError):
+                self.compare(tmp, new_kw={"rank": "DIAMOND"})
+
+    def test_same_period_comparison_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.compare(
+                tmp, new_kw={"fetched_at": NOW + timedelta(days=1)})
+            self.assertEqual(result["old"]["period_id"],
+                             result["new"]["period_id"])
+            self.assertTrue(all(
+                r["usage_delta_points"] == 0 for r in result["rows"]))
+
+    def test_reference_mark_and_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.compare(tmp)
+            text = compare_mod.render_text(result, 20)
+            self.assertIn("分母（総試合数）", text)
+            self.assertIn("開始から", text)
+            self.assertIn("参考", text)  # 999 は500試合
+
+    def test_main_by_period_and_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_snapshot(tmp, period_id=775)
+            make_snapshot(tmp, period_id=800,
+                          fetched_at=NOW + timedelta(days=1))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = compare_mod.main(
+                    ["--data-dir", tmp, "--old-period", "775",
+                     "--new-period", "800", "--json"])
+            self.assertEqual(code, 0)
+            parsed = json.loads(out.getvalue())
+            self.assertEqual(parsed["new"]["period_id"], 800)
+            code = compare_mod.main(
+                ["--data-dir", tmp, "--old-period", "775",
+                 "--new-period", "99999"])
+            self.assertEqual(code, 1)
+
+    def test_main_requires_two_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = make_snapshot(tmp)
+            self.assertEqual(compare_mod.main([str(path)]), 1)
+            self.assertEqual(compare_mod.main([]), 1)
+
+
+class CompareGuardTest(unittest.TestCase):
+    def test_mixed_file_and_period_args_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = make_snapshot(tmp)
+            code = compare_mod.main(
+                [str(path), str(path), "--old-period", "775"])
+            self.assertEqual(code, 1)
+
+    def test_reversed_fetch_times_warn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = make_snapshot(
+                tmp, fetched_at=NOW + timedelta(days=2))
+            new_path = make_snapshot(tmp, fetched_at=NOW)
+            result = compare_mod.build_comparison(
+                common.load_snapshot(old_path),
+                common.load_snapshot(new_path))
+            self.assertEqual(len(result["warnings"]), 1)
+            self.assertIn("警告", compare_mod.render_text(result, 20))
+
+    def test_name_falls_back_to_side_with_slug(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 新側スナップショットのサイトマップに176が無い形を作る
+            snapshot = {
+                "fetched_at": common.iso(NOW),
+                "tool_version": common.TOOL_VERSION,
+                "query": {"event": "Ladder", "period_id": 800,
+                          "period_start_ts": "2026-12-20T16:00:00+00:00",
+                          "rank": "ALL", "decks": False,
+                          "routes": ["archetypes", "sitemap"]},
+                "requests": {},
+                "responses": {
+                    "archetypes": common.make_response_record(
+                        200, {"content-type": "application/json"},
+                        json_body(ARCHETYPES), "utf-8", True),
+                    "sitemap": common.make_response_record(
+                        200, {"content-type": "text/xml"},
+                        SITEMAP.replace(b"176/azorius-control",
+                                        b"999/other-deck"),
+                        "utf-8", True),
+                },
+            }
+            new_path = common.save_snapshot(tmp, snapshot)
+            old_path = make_snapshot(tmp)
+            result = compare_mod.build_comparison(
+                common.load_snapshot(old_path),
+                common.load_snapshot(new_path))
+            row = next(r for r in result["rows"]
+                       if r["archetype_id"] == 176)
+            self.assertEqual(row["name"], "Azorius Control")
+
+
+class CompareIntervalTest(unittest.TestCase):
+    def test_intervals_in_rows_and_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = make_snapshot(
+                tmp, archetypes=[arch(176, 8000, 50.0),
+                                 arch(555, 2000, 40.0)])
+            new_path = make_snapshot(
+                tmp, archetypes=[arch(176, 8000, 55.0),
+                                 arch(777, 2000, 60.0)])
+            result = compare_mod.build_comparison(
+                common.load_snapshot(old_path),
+                common.load_snapshot(new_path))
+            by_id = {r["archetype_id"]: r for r in result["rows"]}
+            for side in ("old_approx_interval_percent",
+                         "new_approx_interval_percent"):
+                interval = by_id[176][side]
+                self.assertIsNotNone(interval)
+                self.assertLess(interval[0], interval[1])
+            self.assertIsNone(by_id[777]["old_approx_interval_percent"])
+            self.assertIsNotNone(by_id[777]["new_approx_interval_percent"])
+            self.assertIsNone(by_id[555]["new_approx_interval_percent"])
+            text = compare_mod.render_text(result, 20)
+            self.assertIn("旧近似区間", text)
+            self.assertIn("新近似区間", text)
+            self.assertIn("近似区間である", text)
+
+    def test_duplicate_archetype_id_is_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dup_path = make_snapshot(
+                tmp, archetypes=[arch(176, 8000, 50.0),
+                                 arch(176, 2000, 40.0)])
+            ok_path = make_snapshot(tmp)
+            with self.assertRaises(FetchError) as ctx:
+                compare_mod.build_comparison(
+                    common.load_snapshot(dup_path),
+                    common.load_snapshot(ok_path))
+            self.assertIn("重複", str(ctx.exception))
+            self.assertIn("176", str(ctx.exception))
+            with self.assertRaises(FetchError):
+                common.validate_archetypes(
+                    [arch(1, 100, 50.0), arch(1, 100, 50.0)])
