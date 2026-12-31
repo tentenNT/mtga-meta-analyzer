@@ -825,3 +825,44 @@ class ProxyAuthAndLengthTest(unittest.TestCase):
         status, _h, body = self.run_body(
             b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
         self.assertEqual((status, body), (200, b"abc"))
+
+
+class PartialConnectResponseTest(unittest.TestCase):
+    def connect_with_response(self, response):
+        from unittest import mock
+
+        class Sock:
+            def __init__(self):
+                self._data = response
+
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                data, self._data = self._data, b""
+                return data
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common.socket, "create_connection",
+                               return_value=Sock()):
+            return common._connect_via_proxy(
+                "http", "proxy", 8080, "api.example.invalid", 443,
+                {}, 10.0)
+
+    def test_zero_byte_disconnect_is_scheme_mismatch(self):
+        with self.assertRaises(common._SchemeMismatchError):
+            self.connect_with_response(b"")
+
+    def test_partial_status_line_is_not_scheme_mismatch(self):
+        with self.assertRaises(FetchError):
+            self.connect_with_response(b"HTTP/1.1 200")
+
+    def test_partial_header_is_not_scheme_mismatch(self):
+        with self.assertRaises(FetchError):
+            self.connect_with_response(
+                b"HTTP/1.1 200 OK\r\nProxy-Agent: x")

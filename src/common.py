@@ -139,10 +139,22 @@ def _read_headers(sock, deadline, clock, url, read_timeout):
     while b"\r\n\r\n" not in buffer:
         if len(buffer) > 65536:
             raise FetchError(f"応答ヘッダーが大きすぎます: {url}")
-        data = _recv_some(sock, deadline, clock, url, read_timeout, last_data)
-        if not data:
+        try:
+            data = _recv_some(sock, deadline, clock, url, read_timeout,
+                              last_data)
+        except (ConnectionResetError, BrokenPipeError) as exc:
+            if buffer:
+                raise FetchError(
+                    f"応答ヘッダーを一部受信した後に切断されました: {url}"
+                ) from exc
             raise http.client.RemoteDisconnected(
-                "応答ヘッダーの途中で切断されました")
+                "応答を一切受け取る前に切断されました") from exc
+        if not data:
+            if buffer:
+                raise FetchError(
+                    f"応答ヘッダーを一部受信した後に切断されました: {url}")
+            raise http.client.RemoteDisconnected(
+                "応答を一切受け取る前に切断されました")
         buffer += data
     head, rest = buffer.split(b"\r\n\r\n", 1)
     lines = head.decode("iso-8859-1").split("\r\n")
