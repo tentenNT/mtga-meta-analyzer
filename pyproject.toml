@@ -1,0 +1,11 @@
+[project]
+name = "mtga-meta-analyzer"
+version = "0.1.0"
+description = "MTG Arenaのスタンダード環境を解析する道具"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+# 依存ライブラリはここで管理する。追加する場合は、必要になった段階で
+# 理由を仕様書（SPEC.md）へ明記してから1つずつ足す。
