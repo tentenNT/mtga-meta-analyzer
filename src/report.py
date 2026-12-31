@@ -33,7 +33,12 @@ def build_parser():
     parser.add_argument("--snapshot", default=None,
                         help="スナップショットファイル（省略時は条件に合う最新）")
     parser.add_argument("--data-dir", default="data")
-    parser.add_argument("--event", default=None)
+    parser.add_argument("--event", default=None,
+                        choices=list(common.EVENTS),
+                        help="イベントで絞る（Ladder=Bo1、"
+                             "Traditional_Ladder=Bo3）")
+    parser.add_argument("--period", type=int, default=None,
+                        help="メタ期間IDで絞る")
     parser.add_argument("--rank", default=None)
     parser.add_argument("--top", type=positive_int, default=20)
     parser.add_argument("--min-games", type=non_negative_int, default=0)
@@ -128,13 +133,31 @@ def render_text(report, top, min_games):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     path = args.snapshot or common.latest_snapshot(
-        args.data_dir, event=args.event, rank=args.rank)
+        args.data_dir, event=args.event, rank=args.rank,
+        period_id=args.period)
     if path is None:
-        print("スナップショットがありません。先に fetch.py で取得してください",
-              file=sys.stderr)
+        conditions = []
+        if args.event:
+            conditions.append(f"イベント={args.event}")
+        if args.period is not None:
+            conditions.append(f"期間ID={args.period}")
+        if args.rank:
+            conditions.append(f"ランク範囲={args.rank}")
+        suffix = f"（{'、'.join(conditions)}）" if conditions else ""
+        print(f"条件に合うスナップショットがありません{suffix}。"
+              "先に fetch.py で取得してください", file=sys.stderr)
         return 1
     try:
         snapshot = common.load_snapshot(path)
+        query = snapshot.get("query", {})
+        if args.event and query.get("event") != args.event:
+            raise FetchError(
+                f"スナップショットのイベント（{query.get('event')}）が"
+                f"指定（{args.event}）と一致しません")
+        if args.period is not None and query.get("period_id") != args.period:
+            raise FetchError(
+                f"スナップショットの期間ID（{query.get('period_id')}）が"
+                f"指定（{args.period}）と一致しません")
         report = build_report(snapshot)
     except (FetchError, KeyError, OSError) as exc:
         print(f"レポートを作れませんでした: {exc}", file=sys.stderr)

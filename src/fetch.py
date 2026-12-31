@@ -1,6 +1,7 @@
 """明示取得してスナップショットを保存する。
 
-最小実装の範囲は Bo1（Ladder）・全ランク・現在メタ期間のアーキタイプ集計。
+範囲は Bo1（Ladder）／Bo3（Traditional_Ladder）・全ランクの
+アーキタイプ集計で、メタ期間は現在期間を既定とし期間ID指定もできる。
 """
 from __future__ import annotations
 
@@ -20,12 +21,13 @@ from common import FetchError
 def build_parser():
     parser = argparse.ArgumentParser(
         description="環境データを取得してスナップショットへ保存する")
-    parser.add_argument("--event", default="Ladder", choices=["Ladder"],
-                        help="イベント（最小実装では Ladder のみ）")
+    parser.add_argument("--event", default="Ladder",
+                        choices=list(common.EVENTS),
+                        help="イベント（Ladder=Bo1、Traditional_Ladder=Bo3）")
     parser.add_argument("--period", type=int, default=None,
                         help="メタ期間ID（省略時は現在期間）")
     parser.add_argument("--rank", default="ALL", choices=["ALL"],
-                        help="ランク範囲（最小実装では ALL のみ）")
+                        help="ランク範囲（現時点では ALL のみ）")
     parser.add_argument("--force", action="store_true",
                         help="6時間間隔を無視して再取得する"
                              "（直前取得から60秒未満は止める）")
