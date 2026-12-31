@@ -8,6 +8,8 @@ Bo3（Traditional_Ladder）の集計は情報源のプレミアム限定のた�
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import sys
 import urllib.parse
@@ -30,6 +32,9 @@ def build_parser():
                         help="メタ期間ID（省略時は現在期間）")
     parser.add_argument("--rank", default="ALL", choices=["ALL"],
                         help="ランク範囲（現時点では ALL のみ）")
+    parser.add_argument("--decks", action="store_true",
+                        help="デッキリスト一覧も取る"
+                             "（無料範囲は Bronze〜Platinum のみ）")
     parser.add_argument("--force", action="store_true",
                         help="6時間間隔を無視して再取得する"
                              "（直前取得から60秒未満は止める）")
@@ -42,6 +47,8 @@ ROUTE_LABELS = {
     "meta_periods": "メタ期間一覧",
     "archetypes": "アーキタイプ集計",
     "sitemap": "アーキタイプ名対応",
+    "decks": "デッキリスト一覧",
+    "titles": "カード名対応表",
 }
 
 
@@ -57,6 +64,7 @@ def fetch_snapshot(args, fetcher=None, now=None, progress=None):
             "情報源のプレミアム限定のため、無料経路では取得できません。"
             "取得は行っていません。Bo1は --event Ladder で取得できます"
         )
+    decks = getattr(args, "decks", False)
     fetcher = fetcher or common.Fetcher()
     previous_progress = fetcher.progress
     now = now or common.utcnow()
@@ -81,7 +89,7 @@ def fetch_snapshot(args, fetcher=None, now=None, progress=None):
         fetcher.progress = progress
     try:
         reason = common.check_cooldown(
-            state, args.event, period_id, args.rank, False, now)
+            state, args.event, period_id, args.rank, decks, now)
         if reason:
             raise FetchError(reason)
         if args.force and state.get("last_request_at"):
@@ -118,7 +126,7 @@ def fetch_snapshot(args, fetcher=None, now=None, progress=None):
 
         if not args.force:
             recent = common.find_recent_snapshot(
-                data_dir, args.event, period_id, args.rank, False, now)
+                data_dir, args.event, period_id, args.rank, decks, now)
             if recent is not None:
                 fetcher.report_progress(
                     "6時間以内のスナップショットを再利用します")
@@ -136,6 +144,39 @@ def fetch_snapshot(args, fetcher=None, now=None, progress=None):
         responses["archetypes"] = common.make_response_record(
             status, headers, body, charset, assumed)
 
+        if decks:
+            params = {"MetaPeriodId": str(period_id),
+                      "RankingClassScopeFilter": common.DECKS_RANK}
+            url = common.DECKS_URL + "?" + urllib.parse.urlencode(params)
+            status, headers, body = get_route("decks", url, params)
+            decks_data, charset, assumed = common.parse_json_body(
+                body, headers, "decks")
+            common.validate_decks(decks_data)
+            responses["decks"] = common.make_response_record(
+                status, headers, body, charset, assumed)
+
+            wanted = set()
+            for entry in decks_data:
+                decoded = common.decode_deckstring(entry["ds"])
+                wanted.update(decoded["main"])
+                wanted.update(decoded["side"])
+                wanted.update(decoded["commanders"])
+                wanted.update(decoded["companions"])
+            status, headers, body = get_route("titles", common.TITLES_URL, {})
+            titles, _charset, _assumed = common.parse_titles(
+                body, headers, wanted)
+            # 対応表全体ではなく、このスナップショットに必要な分だけを
+            # 保存して再現性を保つ。元応答のハッシュは別途記録する。
+            subset = json.dumps(
+                {str(k): titles[k] for k in sorted(titles)},
+                ensure_ascii=False, sort_keys=True).encode("utf-8")
+            record = common.make_response_record(
+                status, {"content-type": "application/json"},
+                subset, "utf-8", False)
+            record["source_sha256"] = hashlib.sha256(body).hexdigest()
+            record["source_bytes"] = len(body)
+            responses["titles"] = record
+
         params = {"format": "standard"}
         url = common.SITEMAP_URL + "?" + urllib.parse.urlencode(params)
         status, headers, body = get_route("sitemap", url, params)
@@ -151,14 +192,16 @@ def fetch_snapshot(args, fetcher=None, now=None, progress=None):
                 "period_id": period_id,
                 "period_start_ts": period["start_ts"],
                 "rank": args.rank,
-                "decks": False,
+                "decks": decks,
+                "decks_rank": common.DECKS_RANK if decks else None,
                 "routes": sorted(responses.keys()),
             },
             "requests": requests,
             "responses": responses,
         }
         path = common.save_snapshot(data_dir, snapshot)
-        key = common.condition_key(args.event, period_id, args.rank, False)
+        key = common.condition_key(args.event, period_id, args.rank,
+                                   decks)
         common.record_attempt(state, key, now, 200)
         common.save_state(data_dir, state)
         return path, False
@@ -166,10 +209,11 @@ def fetch_snapshot(args, fetcher=None, now=None, progress=None):
         if made_request:
             state["last_request_at"] = common.iso(now)
         if period_id is not None:
-            key = common.condition_key(args.event, period_id, args.rank, False)
+            key = common.condition_key(args.event, period_id, args.rank,
+                                   decks)
             common.record_attempt(state, key, now, exc.status)
         common.record_failure(state, args.event, period_id, args.rank,
-                              False, now, exc.status)
+                              decks, now, exc.status)
         common.save_state(data_dir, state)
         raise
     finally:

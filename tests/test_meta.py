@@ -1338,3 +1338,198 @@ class CompareIntervalTest(unittest.TestCase):
             with self.assertRaises(FetchError):
                 common.validate_archetypes(
                     [arch(1, 100, 50.0), arch(1, 100, 50.0)])
+
+
+def encode_deckstring(main, side=None, commanders=(), companions=()):
+    """テスト用に V4 デッキ文字列を組み立てる（main/side は {id: 枚数}）。"""
+    def varint(n):
+        out = bytearray()
+        while True:
+            byte = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(byte | 0x80)
+            else:
+                out.append(byte)
+                return bytes(out)
+
+    def bucket(cards, qty):
+        ids = sorted(i for i, q in cards.items()
+                     if (q == qty if qty is not None else q not in (1, 2, 3, 4)))
+        out = bytearray(varint(len(ids)))
+        cum = 0
+        for title_id in ids:
+            if qty is None:
+                out += varint(cards[title_id])
+            out += varint(title_id - cum)
+            cum = title_id
+        return bytes(out)
+
+    def board(cards):
+        return b"".join(bucket(cards, q) for q in (1, 2, 3, 4, None))
+
+    out = bytearray(b"\x00\x04")
+    specials = [(i, 1) for i in commanders] + [(i, 2) for i in companions]
+    specials.sort()
+    out += varint(len(specials))
+    cum = 0
+    for title_id, mechanism in specials:
+        out += varint(title_id - cum)
+        out += varint(mechanism)
+        cum = title_id
+    out += varint(1) + board(main)
+    if side:
+        out += varint(2) + board(side)
+    out += varint(0)
+    return base64.urlsafe_b64encode(bytes(out)).decode().rstrip("=")
+
+
+class DeckstringTest(unittest.TestCase):
+    def test_round_trip_buckets_and_side(self):
+        ds = encode_deckstring(
+            {648: 21, 40935: 4, 810978: 3, 812316: 2, 812347: 1},
+            side={1000: 2, 2000: 1})
+        decoded = common.decode_deckstring(ds)
+        self.assertEqual(decoded["main"],
+                         {648: 21, 40935: 4, 810978: 3, 812316: 2,
+                          812347: 1})
+        self.assertEqual(decoded["side"], {1000: 2, 2000: 1})
+        self.assertEqual(decoded["commanders"], [])
+
+    def test_commander_and_companion(self):
+        ds = encode_deckstring({648: 10}, commanders=[500],
+                               companions=[700])
+        decoded = common.decode_deckstring(ds)
+        self.assertEqual(decoded["commanders"], [500])
+        self.assertEqual(decoded["companions"], [700])
+
+    def test_invalid_inputs_stop(self):
+        for bad in ["", "!!!", base64.urlsafe_b64encode(b"\x01\x04\x00").decode()]:
+            with self.assertRaises(FetchError):
+                common.decode_deckstring(bad)
+
+    def test_validate_decks_rejects_bad_rs(self):
+        with self.assertRaises(FetchError):
+            common.validate_decks(
+                [{"ds": "x", "ptg": 1, "rs": {"p": [10, 11, 300]}}])
+        with self.assertRaises(FetchError):
+            common.validate_decks([])
+
+
+class DecksFetchTest(unittest.TestCase):
+    def test_fetch_decks_saves_subset_titles(self):
+        import decks as decks_mod
+        deck = {"ds": encode_deckstring({648: 21, 40935: 4}),
+                "ptg": 304, "rs": {"p": [65, 34, 386]}, "ac": [], "cb": 1}
+        titles = [{"id": 648, "text": "Plains"},
+                  {"id": 40935, "text": "Ethereal Armor"},
+                  {"id": 999999, "text": "Unused Card"}]
+        transport = FakeTransport([
+            ok(json_body(PERIODS)),
+            ok(json_body(ARCHETYPES)),
+            ok(json_body([deck])),
+            ok(json_body(titles)),
+            ok(SITEMAP, "text/xml"),
+        ])
+        fetcher = common.Fetcher(transport=transport,
+                                 sleep=lambda _s: None,
+                                 clock=lambda: 0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(event="Ladder", period=None, rank="ALL",
+                                   decks=True, force=False, data_dir=tmp)
+            path, reused = fetch_mod.fetch_snapshot(
+                args, fetcher=fetcher, now=NOW)
+            self.assertFalse(reused)
+            self.assertIn("BRONZE_TO_PLATINUM", transport.calls[2])
+            snapshot = common.load_snapshot(path)
+            self.assertTrue(snapshot["query"]["decks"])
+            self.assertEqual(snapshot["query"]["decks_rank"],
+                             "BRONZE_TO_PLATINUM")
+            saved_titles = json.loads(
+                snapshot["responses"]["titles"]["_body"].decode())
+            self.assertEqual(saved_titles,
+                             {"648": "Plains", "40935": "Ethereal Armor"})
+            report = decks_mod.build_adoption(snapshot)
+            self.assertEqual(report["deck_count"], 1)
+            self.assertEqual(report["total_matches"], 65)
+            plains = [c for c in report["cards"]
+                      if c["name_en"] == "Plains"][0]
+            self.assertEqual(plains["adoption_by_decks_percent"], 100.0)
+            self.assertEqual(plains["avg_copies_when_included"], 21.0)
+
+
+class AdoptionTest(unittest.TestCase):
+    def make_decks_snapshot(self, tmp):
+        import decks as decks_mod
+        entries = [
+            {"ds": encode_deckstring({648: 20, 100: 4}), "ptg": 304,
+             "rs": {"p": [90, 50, 300]}, "ac": [], "cb": 1},
+            {"ds": encode_deckstring({648: 22, 200: 4}), "ptg": 176,
+             "rs": {"g": [10, 5, 300]}, "ac": [], "cb": 3},
+        ]
+        snapshot = {
+            "fetched_at": common.iso(NOW),
+            "query": {"event": "Ladder", "period_id": 775, "rank": "ALL",
+                      "decks": True, "decks_rank": "BRONZE_TO_PLATINUM"},
+            "responses": {
+                "decks": {"_body": json_body(entries)},
+                "titles": {"_body": json_body(
+                    {"648": "Plains", "100": "Card A"})},
+                "sitemap": {"_body": SITEMAP},
+            },
+        }
+        return decks_mod, snapshot
+
+    def test_weighted_and_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            decks_mod, snapshot = self.make_decks_snapshot(tmp)
+            report = decks_mod.build_adoption(snapshot)
+            plains = [c for c in report["cards"]
+                      if c["name_en"] == "Plains"][0]
+            self.assertEqual(plains["adoption_by_decks_percent"], 100.0)
+            card_a = [c for c in report["cards"]
+                      if c["name_en"] == "Card A"][0]
+            self.assertEqual(card_a["adoption_by_decks_percent"], 50.0)
+            self.assertEqual(card_a["adoption_by_matches_percent"], 90.0)
+            self.assertEqual(report["unknown_title_ids"], [200])
+
+    def test_archetype_filter_by_slug(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            decks_mod, snapshot = self.make_decks_snapshot(tmp)
+            report = decks_mod.build_adoption(snapshot, "azorius-control")
+            self.assertEqual(report["deck_count"], 1)
+            with self.assertRaises(FetchError):
+                decks_mod.build_adoption(snapshot, "no-such-archetype")
+
+
+class DeckstringTerminatorTest(unittest.TestCase):
+    def test_missing_terminator_is_error(self):
+        ds = encode_deckstring({648: 21, 40935: 4})
+        raw = base64.urlsafe_b64decode(ds + "=" * (-len(ds) % 4))
+        self.assertEqual(raw[-1], 0)
+        truncated = base64.urlsafe_b64encode(raw[:-1]).decode().rstrip("=")
+        with self.assertRaises(FetchError):
+            common.decode_deckstring(truncated)
+
+    def test_truncated_mid_board_is_error(self):
+        ds = encode_deckstring({648: 21, 40935: 4, 810978: 3})
+        raw = base64.urlsafe_b64decode(ds + "=" * (-len(ds) % 4))
+        for cut in range(5, len(raw)):
+            truncated = base64.urlsafe_b64encode(
+                raw[:cut]).decode().rstrip("=")
+            with self.assertRaises(FetchError, msg=f"cut={cut}"):
+                common.decode_deckstring(truncated)
+
+    def test_real_sample_fixed(self):
+        # 2026-12-31に取得した実データ1件（Mono White Auras）。
+        # 期待値は情報源のデッキページ表示と突き合わせて確認した。
+        ds = "AAQAAQAAAaDqQQnnvwL7_y66Ch8EJ-nrDrGwA90SARWIBQA"
+        decoded = common.decode_deckstring(ds)
+        self.assertEqual(decoded["commanders"], [])
+        self.assertEqual(decoded["companions"], [])
+        self.assertEqual(decoded["side"], {})
+        self.assertEqual(decoded["main"], {
+            648: 21, 40935: 4, 810978: 4, 812316: 4, 812347: 4,
+            812351: 4, 812390: 4, 1055567: 4, 1078560: 3,
+            1110912: 4, 1113309: 4,
+        })
