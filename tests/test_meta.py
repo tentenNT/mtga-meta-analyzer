@@ -1,4 +1,6 @@
 import base64
+import contextlib
+import io
 import hashlib
 import json
 import sys
@@ -869,31 +871,64 @@ class PartialConnectResponseTest(unittest.TestCase):
 
 
 class Bo3AndPeriodTest(unittest.TestCase):
-    def fetch_ok(self, tmp, **overrides):
-        transport = FakeTransport([
-            ok(json_body(PERIODS)), ok(json_body(ARCHETYPES)),
-            ok(SITEMAP, "text/xml")])
-        fetcher, _s = make_fetcher(transport)
-        path, reused = fetch_mod.fetch_snapshot(
-            fetch_args(tmp, **overrides), fetcher=fetcher, now=NOW)
-        return path, reused, transport
+    """Bo3集計はプレミアム限定のため無料経路では取得しない。
 
-    def test_bo3_current_period(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path, reused, transport = self.fetch_ok(
-                tmp, event="Traditional_Ladder")
-            self.assertFalse(reused)
-            self.assertIn("Traditional_Ladder_776", path.name)
-            self.assertIn("MetaPeriodId=776", transport.calls[1])
-            snap = common.load_snapshot(path)
-            self.assertEqual(snap["query"]["event"], "Traditional_Ladder")
-            self.assertEqual(snap["query"]["period_id"], 776)
+    既存のBo3スナップショット表示と期間絞り込みは従来どおり使える。
+    """
 
-    def test_bo3_explicit_period(self):
+    def save_bo3_snapshot(self, tmp):
+        snapshot = {
+            "fetched_at": common.iso(NOW),
+            "tool_version": common.TOOL_VERSION,
+            "query": {"event": "Traditional_Ladder", "period_id": 776,
+                      "period_start_ts": "2026-11-10T16:00:00+00:00",
+                      "rank": "ALL", "decks": False,
+                      "routes": ["archetypes", "meta_periods", "sitemap"]},
+            "requests": {},
+            "responses": {
+                "archetypes": common.make_response_record(
+                    200, {"content-type": "application/json"},
+                    json_body(ARCHETYPES), "utf-8", True),
+                "sitemap": common.make_response_record(
+                    200, {"content-type": "text/xml"}, SITEMAP, "utf-8", True),
+            },
+        }
+        return common.save_snapshot(tmp, snapshot)
+
+    def test_bo3_fetch_stops_without_any_request(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path, _r, _t = self.fetch_ok(
-                tmp, event="Traditional_Ladder", period=776)
-            self.assertIn("Traditional_Ladder_776", path.name)
+            data_dir = Path(tmp) / "data"
+            transport = FakeTransport([])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError) as ctx:
+                fetch_mod.fetch_snapshot(
+                    fetch_args(data_dir, event="Traditional_Ladder"),
+                    fetcher=fetcher, now=NOW)
+            self.assertIn("プレミアム限定", str(ctx.exception))
+            self.assertEqual(transport.calls, [])
+            self.assertFalse(data_dir.exists())
+
+    def test_bo3_fetch_with_period_also_stops_without_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp, event="Traditional_Ladder", period=776),
+                    fetcher=fetcher, now=NOW)
+            self.assertEqual(transport.calls, [])
+
+    def test_existing_bo3_snapshot_still_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bo3 = self.save_bo3_snapshot(tmp)
+            found = common.latest_snapshot(
+                tmp, event="Traditional_Ladder", period_id=776)
+            self.assertEqual(found, bo3)
+            self.assertIsNone(common.latest_snapshot(
+                tmp, event="Traditional_Ladder", period_id=775))
+            report = report_mod.build_report(common.load_snapshot(bo3))
+            self.assertEqual(report["event"], "Traditional_Ladder")
+            self.assertEqual(report["period_id"], 776)
 
     def test_period_event_mismatch_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -901,7 +936,7 @@ class Bo3AndPeriodTest(unittest.TestCase):
             fetcher, _s = make_fetcher(transport)
             with self.assertRaises(FetchError):
                 fetch_mod.fetch_snapshot(
-                    fetch_args(tmp, event="Traditional_Ladder", period=775),
+                    fetch_args(tmp, period=776),
                     fetcher=fetcher, now=NOW)
             self.assertEqual(len(transport.calls), 1)
 
@@ -913,24 +948,101 @@ class Bo3AndPeriodTest(unittest.TestCase):
                 fetch_mod.fetch_snapshot(
                     fetch_args(tmp, period=99999), fetcher=fetcher, now=NOW)
 
-    def test_report_filters_by_event_and_period(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bo1, _r, _t = self.fetch_ok(tmp)
-            bo3, _r, _t = self.fetch_ok(tmp, event="Traditional_Ladder")
-            found = common.latest_snapshot(
-                tmp, event="Traditional_Ladder", period_id=776)
-            self.assertEqual(found, bo3)
-            self.assertIsNone(common.latest_snapshot(
-                tmp, event="Traditional_Ladder", period_id=775))
-            self.assertEqual(
-                common.latest_snapshot(tmp, event="Ladder"), bo1)
-
     def test_report_rejects_mismatched_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bo1, _r, _t = self.fetch_ok(tmp)
+            transport = FakeTransport([
+                ok(json_body(PERIODS)), ok(json_body(ARCHETYPES)),
+                ok(SITEMAP, "text/xml")])
+            fetcher, _s = make_fetcher(transport)
+            bo1, _r = fetch_mod.fetch_snapshot(
+                fetch_args(tmp), fetcher=fetcher, now=NOW)
             code = report_mod.main(
                 ["--snapshot", str(bo1), "--event", "Traditional_Ladder"])
             self.assertEqual(code, 1)
             code = report_mod.main(
                 ["--snapshot", str(bo1), "--period", "776"])
             self.assertEqual(code, 1)
+
+
+class ProgressTest(unittest.TestCase):
+    def test_progress_reports_routes_and_202_waits_in_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([
+                ok(json_body(PERIODS)),
+                (202, {}, b""), ok(json_body(ARCHETYPES)),
+                ok(SITEMAP, "text/xml")])
+            fetcher, sleeps = make_fetcher(transport)
+            messages = []
+            fetch_mod.fetch_snapshot(
+                fetch_args(tmp), fetcher=fetcher, now=NOW,
+                progress=messages.append)
+            self.assertEqual(messages[0], "メタ期間一覧を取得中…")
+            self.assertIn("アーキタイプ集計を取得中…", messages)
+            wait_msgs = [m for m in messages if "HTTP 202" in m]
+            self.assertEqual(len(wait_msgs), 1)
+            self.assertIn("15秒", wait_msgs[0])
+            self.assertIn("1/5回目", wait_msgs[0])
+            self.assertIn("アーキタイプ集計を取得中…（2回目）", messages)
+            self.assertEqual(messages[-1], "アーキタイプ名対応を取得中…")
+            self.assertIn(15, sleeps)
+
+    def test_progress_reports_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([
+                ok(json_body(PERIODS)), ok(json_body(ARCHETYPES)),
+                ok(SITEMAP, "text/xml")])
+            fetcher, _s = make_fetcher(transport)
+            fetch_mod.fetch_snapshot(fetch_args(tmp), fetcher=fetcher, now=NOW)
+            transport2 = FakeTransport([ok(json_body(PERIODS))])
+            fetcher2, _s = make_fetcher(transport2)
+            messages = []
+            _path, reused = fetch_mod.fetch_snapshot(
+                fetch_args(tmp), fetcher=fetcher2, now=NOW,
+                progress=messages.append)
+            self.assertTrue(reused)
+            self.assertIn(
+                "6時間以内のスナップショットを再利用します", messages)
+
+
+class ProgressSeparationTest(unittest.TestCase):
+    def test_main_progress_goes_to_stderr_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                code = fetch_mod.main(
+                    ["--event", "Traditional_Ladder", "--data-dir", tmp])
+            self.assertEqual(code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("プレミアム限定", err.getvalue())
+
+    def test_bo3_stop_leaves_existing_state_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = {"conditions": {}, "last_request_at": None,
+                     "last_failure": None}
+            common.save_state(tmp, state)
+            before = Path(tmp, "state.json").read_bytes()
+            transport = FakeTransport([])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp, event="Traditional_Ladder"),
+                    fetcher=fetcher, now=NOW)
+            self.assertEqual(Path(tmp, "state.json").read_bytes(), before)
+            self.assertFalse(Path(tmp, ".fetch.lock").exists())
+
+    def test_progress_callback_failure_does_not_stop_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([
+                ok(json_body(PERIODS)), ok(json_body(ARCHETYPES)),
+                ok(SITEMAP, "text/xml")])
+            fetcher, _s = make_fetcher(transport)
+
+            def broken(_message):
+                raise BrokenPipeError("stderr closed")
+
+            path, reused = fetch_mod.fetch_snapshot(
+                fetch_args(tmp), fetcher=fetcher, now=NOW, progress=broken)
+            self.assertFalse(reused)
+            self.assertTrue(Path(path).exists())
+            self.assertIsNone(fetcher.progress)

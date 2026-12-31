@@ -27,6 +27,8 @@ from pathlib import Path
 TOOL_NAME = "mtga-meta-analyzer"
 TOOL_VERSION = "0.1.0"
 EVENTS = ("Ladder", "Traditional_Ladder")
+# 無料経路では集計が返らない（プレミアム限定）イベント
+PREMIUM_ONLY_EVENTS = ("Traditional_Ladder",)
 
 META_PERIODS_URL = "https://api.mtga.untapped.gg/api/v1/meta-periods/active"
 ARCHETYPES_URL = (
@@ -405,13 +407,22 @@ class Fetcher:
     """直列・間隔・202再試行・全体上限を守って取得する。"""
 
     def __init__(self, transport=http_transport, sleep=time.sleep,
-                 clock=time.monotonic, wall=utcnow):
+                 clock=time.monotonic, wall=utcnow, progress=None):
         self.transport = transport
         self.sleep = sleep
         self.clock = clock
         self.wall = wall
+        self.progress = progress
         self.deadline = None
         self.last_request_at = None
+
+    def _report(self, message):
+        # 進捗表示の失敗（標準エラーの切断など）で取得を止めない
+        if self.progress is not None:
+            try:
+                self.progress(message)
+            except (OSError, ValueError):
+                pass
 
     def _wait_interval(self):
         if self.last_request_at is None:
@@ -420,10 +431,11 @@ class Fetcher:
         if elapsed < REQUEST_MIN_INTERVAL:
             self.sleep(REQUEST_MIN_INTERVAL - elapsed)
 
-    def get(self, url):
+    def get(self, url, label=None):
         """200の応答を (status, headers, body) で返す。
 
         202は上限付きで再試行し、403・429とその他のエラーは即停止する。
+        label があれば進捗表示に使う表示名になる（無ければ表示しない）。
         """
         if self.deadline is None:
             self.deadline = self.clock() + OVERALL_DEADLINE
@@ -435,6 +447,9 @@ class Fetcher:
                 raise FetchError(
                     "全体上限（10分）を超えたため止めます: " + url)
             self.last_request_at = self.clock()
+            if label:
+                suffix = f"（{attempt}回目）" if attempt > 1 else ""
+                self._report(f"{label}を取得中…{suffix}")
             status, resp_headers, body = self.transport(
                 url, headers,
                 connect_timeout=min(CONNECT_TIMEOUT, remaining),
@@ -471,6 +486,10 @@ class Fetcher:
                     "待ち時間が全体上限（10分）を超えるため止めます: " + url,
                     status=202,
                 )
+            if label:
+                self._report(
+                    f"{label}: HTTP 202 のため{wait:g}秒待って"
+                    f"再試行します（{attempt}/{MAX_202_ATTEMPTS}回目）")
             self.sleep(wait)
         raise AssertionError("unreachable")
 
