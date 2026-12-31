@@ -321,7 +321,7 @@ def fake_proxy_conn(request_error=None):
     class FakeResponse:
         status = 200
 
-        def read(self, _size):
+        def read1(self, _size):
             return b""
 
         def getheaders(self):
@@ -352,7 +352,7 @@ class ProxyAndDeadlineTest(unittest.TestCase):
         calls = []
 
         def fake_connect(scheme, proxy_host, proxy_port, target_host,
-                         target_port, tunnel_headers, timeout):
+                         target_port, tunnel_headers, timeout, **kwargs):
             calls.append((scheme, proxy_host, proxy_port,
                           target_host, target_port))
             if connect_side_effect:
@@ -397,7 +397,7 @@ class ProxyAndDeadlineTest(unittest.TestCase):
 
         def side_effect(scheme):
             if scheme == "http":
-                return http.client.RemoteDisconnected("closed")
+                return common._SchemeMismatchError("closed")
             return fake_proxy_conn()
 
         calls = self.run_transport("http://proxy.example:8080", side_effect)
@@ -410,7 +410,7 @@ class ProxyAndDeadlineTest(unittest.TestCase):
         conn = fake_proxy_conn(
             request_error=http.client.RemoteDisconnected("closed"))
 
-        def fake_connect(scheme, *args):
+        def fake_connect(scheme, *args, **kwargs):
             calls.append(scheme)
             return conn
 
@@ -432,7 +432,7 @@ class ProxyAndDeadlineTest(unittest.TestCase):
         from unittest import mock
         calls = []
 
-        def fake_connect(scheme, *args):
+        def fake_connect(scheme, *args, **kwargs):
             calls.append(scheme)
             raise side_effect(scheme)
 
@@ -455,7 +455,7 @@ class ProxyAndDeadlineTest(unittest.TestCase):
         class SlowResponse:
             status = 200
 
-            def read(self, _size):
+            def read1(self, _size):
                 reads[0] += 1
                 clock[0] += 100  # 読み取り間隔はタイムアウト未満でも進む
                 return b"x"
@@ -532,3 +532,83 @@ class ProxyAndDeadlineTest(unittest.TestCase):
             parser.parse_args(["--top", "-1"])
         with self.assertRaises(SystemExit):
             parser.parse_args(["--min-games", "-5"])
+
+
+class DeadlineStagesTest(unittest.TestCase):
+    def test_deadline_already_exceeded_no_connect(self):
+        from unittest import mock
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy") as connect:
+            with self.assertRaises(FetchError):
+                common.http_transport(
+                    "https://api.example.invalid/x", {},
+                    deadline=100.0, clock=lambda: 200.0)
+        connect.assert_not_called()
+
+    def test_target_tls_failure_does_not_fall_back(self):
+        # CONNECT成功後の取得先TLS失敗は _SchemeMismatchError にならず
+        # そのまま失敗として伝わる
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append(scheme)
+            raise OSError("target TLS handshake failed")
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        self.assertEqual(calls, ["http"])
+
+    def test_real_response_read1_slow_stream(self):
+        # 実際のHTTPResponseで、少量ずつ届く本文をread1で読む形を確認する
+        import http.client
+        import io
+        clock = [0.0]
+
+        class SlowStream(io.RawIOBase):
+            def __init__(self):
+                self.data = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"
+                self.pos = 0
+
+            def readable(self):
+                return True
+
+            def readinto(self, b):
+                clock[0] += 10
+                if self.pos < len(self.data):
+                    chunk = self.data[self.pos:self.pos + 1]
+                    self.pos += 1
+                else:
+                    chunk = b"x"
+                b[:len(chunk)] = chunk
+                return len(chunk)
+
+        class FakeSock:
+            def makefile(self, mode):
+                return io.BufferedReader(SlowStream(), buffer_size=1)
+
+            def settimeout(self, _t):
+                pass
+
+        resp = http.client.HTTPResponse(FakeSock())
+        # ヘッダー読み込み自体も少量ずつ進むため、期限確認は本文側で行う
+        resp.begin()
+        reads = 0
+        with self.assertRaises(FetchError):
+            while True:
+                if clock[0] >= 600:
+                    raise FetchError("deadline")
+                chunk = resp.read1(65536)
+                reads += 1
+                if not chunk:
+                    break
+        self.assertGreater(reads, 0)

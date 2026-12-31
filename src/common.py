@@ -75,29 +75,71 @@ def parse_iso(text):
 
 # --- 通信層（差し替え可能） ---
 
+class _SchemeMismatchError(Exception):
+    """プロキシのスキーム不一致で説明できる接続失敗（フォールバック可）。"""
+
+
+def _remaining(deadline, clock, url):
+    if deadline is None:
+        return None
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise FetchError(
+            f"全体上限（10分）に達したため通信を中止します: {url}")
+    return remaining
+
+
 def _connect_via_proxy(scheme, proxy_host, proxy_port, target_host,
-                       target_port, tunnel_headers, timeout):
+                       target_port, tunnel_headers, timeout,
+                       deadline=None, clock=time.monotonic, url=""):
     """CONNECTトンネルを確立し、取得先とのTLS接続済み接続を返す。
 
     scheme はプロキシ自体への接続方式。http なら平文でCONNECTし、
     https ならプロキシとTLSを張ってからCONNECTする。どちらの場合も
     トンネル内では取得先とTLSを張る。GETはまだ送信していない。
+
+    フォールバック可能な失敗は _SchemeMismatchError として送出する。
+    対象は、CONNECT応答を一切受け取る前の失敗だけである。http表記で
+    TLSを要求するプロキシでは平文CONNECTが応答無しに切断される形で
+    しか不一致を検出できず、その時点ではトンネルも取得先への接続も
+    成立していない。CONNECT応答を受けた後（認証失敗を含む）と、
+    取得先とのTLSハンドシェイク中の失敗は対象にしない。
     """
-    sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    def stage_timeout():
+        remaining = _remaining(deadline, clock, url)
+        return timeout if remaining is None else min(timeout, remaining)
+
+    try:
+        sock = socket.create_connection((proxy_host, proxy_port),
+                                        timeout=stage_timeout())
+    except (OSError, http.client.HTTPException) as exc:
+        raise _SchemeMismatchError(str(exc)) from exc
     try:
         context = ssl.create_default_context()
         if scheme == "https":
-            sock = context.wrap_socket(sock, server_hostname=proxy_host)
+            sock.settimeout(stage_timeout())
+            try:
+                sock = context.wrap_socket(sock, server_hostname=proxy_host)
+            except ssl.SSLCertVerificationError:
+                raise
+            except (OSError, http.client.HTTPException) as exc:
+                raise _SchemeMismatchError(str(exc)) from exc
         lines = [f"CONNECT {target_host}:{target_port} HTTP/1.1",
                  f"Host: {target_host}:{target_port}"]
         lines += [f"{k}: {v}" for k, v in tunnel_headers.items()]
-        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
-        response = http.client.HTTPResponse(sock)
-        response.begin()
+        sock.settimeout(stage_timeout())
+        try:
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            response = http.client.HTTPResponse(sock)
+            response.begin()
+        except (OSError, http.client.HTTPException) as exc:
+            # 応答を一切受け取っていない失敗だけがスキーム不一致の候補
+            raise _SchemeMismatchError(str(exc)) from exc
         status = response.status
         response.close()
         if status != 200:
             raise OSError(f"Tunnel connection failed: {status}")
+        sock.settimeout(stage_timeout())
         sock = context.wrap_socket(sock, server_hostname=target_host)
     except Exception:
         try:
@@ -111,11 +153,14 @@ def _connect_via_proxy(scheme, proxy_host, proxy_port, target_host,
     return conn
 
 
-def _open_connection(url, headers, connect_timeout, read_timeout):
+def _open_connection(url, headers, connect_timeout, read_timeout,
+                     deadline=None, clock=time.monotonic):
     """接続して応答ヘッダーまで読む。戻り値は (接続, 応答)。
 
-    プロキシ方式のフォールバックは、GET送信前の接続確立失敗だけに限る。
-    認証失敗（CONNECTへの応答あり）と証明書検証失敗では再試行しない。
+    プロキシ方式のフォールバックは、CONNECT応答を受け取る前の
+    スキーム不一致で説明できる失敗だけに限る。認証失敗と証明書
+    検証失敗、取得先TLSの失敗、GET送信後の失敗では再試行しない。
+    全段階で絶対期限を確認し、タイムアウトを残り時間以下にする。
     """
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https":
@@ -140,43 +185,59 @@ def _open_connection(url, headers, connect_timeout, read_timeout):
                 credentials += ":" + urllib.parse.unquote(proxy_parts.password)
             tunnel_headers["Proxy-Authorization"] = "Basic " + base64.b64encode(
                 credentials.encode()).decode("ascii")
-        # スキーム表記と実態が違うプロキシ対策として、接続確立に
-        # 失敗した場合だけもう一方の方式を試す。GET送信後は再送しない。
         schemes = [proxy_parts.scheme,
                    "https" if proxy_parts.scheme == "http" else "http"]
         last_error = None
         for scheme in schemes:
+            remaining = _remaining(deadline, clock, url)
+            attempt_timeout = (connect_timeout if remaining is None
+                               else min(connect_timeout, remaining))
             try:
                 conn = _connect_via_proxy(
                     scheme, proxy_parts.hostname,
                     proxy_parts.port or default_port,
                     parts.hostname, parts.port or 443,
-                    tunnel_headers, connect_timeout)
+                    tunnel_headers, attempt_timeout,
+                    deadline=deadline, clock=clock, url=url)
                 break
-            except ssl.SSLCertVerificationError as exc:
+            except _SchemeMismatchError as exc:
+                last_error = exc
+            except FetchError:
+                raise
+            except (OSError, http.client.HTTPException) as exc:
                 raise FetchError(
                     f"通信に失敗しました: {url} ({exc})") from exc
-            except (OSError, http.client.HTTPException) as exc:
-                if str(exc).startswith("Tunnel connection failed"):
-                    # CONNECTへの応答（認証失敗など）は方式変更で直らない
-                    raise FetchError(
-                        f"通信に失敗しました: {url} ({exc})") from exc
-                last_error = exc
         if conn is None:
             raise FetchError(f"通信に失敗しました: {url} ({last_error})")
     else:
+        remaining = _remaining(deadline, clock, url)
         conn = http.client.HTTPSConnection(
-            parts.hostname, parts.port or 443, timeout=connect_timeout)
+            parts.hostname, parts.port or 443,
+            timeout=(connect_timeout if remaining is None
+                     else min(connect_timeout, remaining)))
         try:
             conn.connect()
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
             raise FetchError(f"通信に失敗しました: {url} ({exc})") from exc
     try:
-        conn.request("GET", path, headers=headers)
+        remaining = _remaining(deadline, clock, url)
         if conn.sock is not None:
-            conn.sock.settimeout(read_timeout)
-        return conn, conn.getresponse()
+            conn.sock.settimeout(
+                read_timeout if remaining is None
+                else min(read_timeout, remaining))
+        conn.request("GET", path, headers=headers)
+        remaining = _remaining(deadline, clock, url)
+        if conn.sock is not None:
+            conn.sock.settimeout(
+                read_timeout if remaining is None
+                else min(read_timeout, remaining))
+        resp = conn.getresponse()
+        _remaining(deadline, clock, url)
+        return conn, resp
+    except FetchError:
+        conn.close()
+        raise
     except (OSError, http.client.HTTPException) as exc:
         conn.close()
         raise FetchError(f"通信に失敗しました: {url} ({exc})") from exc
@@ -192,7 +253,9 @@ def http_transport(url, headers, connect_timeout=CONNECT_TIMEOUT,
     deadline（clockと同じ単調時計の絶対期限）があれば、本文読み込み中も
     確認して到達時点で中止する。
     """
-    conn, resp = _open_connection(url, headers, connect_timeout, read_timeout)
+    conn, resp = _open_connection(url, headers, connect_timeout,
+                                  read_timeout, deadline=deadline,
+                                  clock=clock)
     try:
         chunks = []
         total = 0
@@ -205,7 +268,9 @@ def http_transport(url, headers, connect_timeout=CONNECT_TIMEOUT,
                         f"中止します: {url}")
                 if conn.sock is not None:
                     conn.sock.settimeout(min(read_timeout, remaining))
-            chunk = resp.read(65536)
+            # read1は最大1回の生読み込みで戻るため、少量ずつ届く
+            # 応答でも期限確認へ戻れる
+            chunk = resp.read1(65536)
             if not chunk:
                 break
             total += len(chunk)
