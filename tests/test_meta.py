@@ -1082,3 +1082,41 @@ class ReuseProgressGuardTest(unittest.TestCase):
                     fetcher=fetcher, now=NOW, progress=messages.append)
             self.assertEqual(messages, [])
             self.assertEqual(transport.calls, [])
+
+
+class ProgressRestoreTest(unittest.TestCase):
+    def test_lock_failure_restores_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".fetch.lock").write_text("")
+            transport = FakeTransport([])
+            fetcher, _s = make_fetcher(transport)
+            original = lambda _m: None
+            fetcher.progress = original
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp), fetcher=fetcher, now=NOW,
+                    progress=lambda _m: None)
+            self.assertIs(fetcher.progress, original)
+            self.assertEqual(transport.calls, [])
+
+    def test_success_and_failure_restore_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([
+                ok(json_body(PERIODS)), ok(json_body(ARCHETYPES)),
+                ok(SITEMAP, "text/xml")])
+            fetcher, _s = make_fetcher(transport)
+            original = lambda _m: None
+            fetcher.progress = original
+            fetch_mod.fetch_snapshot(
+                fetch_args(tmp), fetcher=fetcher, now=NOW,
+                progress=lambda _m: None)
+            self.assertIs(fetcher.progress, original)
+            transport2 = FakeTransport([(403, {}, b"")])
+            fetcher2, _s = make_fetcher(transport2)
+            fetcher2.progress = original
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp, force=True), fetcher=fetcher2,
+                    now=NOW + timedelta(hours=7),
+                    progress=lambda _m: None)
+            self.assertIs(fetcher2.progress, original)

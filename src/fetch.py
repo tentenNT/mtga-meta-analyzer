@@ -59,8 +59,6 @@ def fetch_snapshot(args, fetcher=None, now=None, progress=None):
         )
     fetcher = fetcher or common.Fetcher()
     previous_progress = fetcher.progress
-    if progress is not None:
-        fetcher.progress = progress
     now = now or common.utcnow()
     data_dir = Path(args.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -76,6 +74,11 @@ def fetch_snapshot(args, fetcher=None, now=None, progress=None):
     state = common.load_state(data_dir)
     period_id = args.period
     made_request = False
+    # 差し替えはロック取得後の本処理直前に行い、復元は finally で
+    # 必ず行う。事前処理（保存先作成・ロック取得）で失敗した場合は
+    # 差し替え自体が起きないため、元の進捗コールバックが残る。
+    if progress is not None:
+        fetcher.progress = progress
     try:
         reason = common.check_cooldown(
             state, args.event, period_id, args.rank, False, now)
