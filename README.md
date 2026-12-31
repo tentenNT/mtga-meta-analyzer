@@ -24,7 +24,8 @@ python3 src/report.py --json
 
 # 2つのスナップショットを比較する（通信しない）
 python3 src/compare.py --old-period 775 --new-period 800
-python3 src/compare.py data/snapshots/<旧>.json data/snapshots/<新>.json
+python3 src/compare.py data/snapshots/OLD.json data/snapshots/NEW.json
+# OLD.json / NEW.json は実際のスナップショットファイル名に置き換える
 python3 src/compare.py --old-period 775 --new-period 800 --json
 ```
 
