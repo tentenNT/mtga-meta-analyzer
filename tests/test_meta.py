@@ -725,3 +725,103 @@ class FallbackDirectionTest(unittest.TestCase):
         calls = self.run_https_proxy(
             ssl.SSLCertVerificationError("cert verify failed"))
         self.assertEqual([c[0] for c in calls], ["https"])
+
+
+class ProxyAuthAndLengthTest(unittest.TestCase):
+    def test_http_proxy_with_credentials_uses_https_only(self):
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append(scheme)
+            return fake_proxy_conn()
+
+        with mock.patch.object(
+                common.urllib.request, "getproxies",
+                return_value={"https": "http://user:pass@proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            status, _h, _b = common.http_transport(
+                "https://api.example.invalid/x", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, ["https"])  # 平文CONNECTを試さない
+
+    def test_plain_connect_sends_no_auth_header(self):
+        # 実際の _connect_via_proxy とソケット送信を通す
+        from unittest import mock
+        sent = []
+
+        class FakeSock:
+            def __init__(self):
+                self._data = b"HTTP/1.1 200 OK\r\n\r\n"
+
+            def sendall(self, data):
+                sent.append(data)
+
+            def recv(self, _size):
+                data, self._data = self._data, b""
+                return data
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        fake = FakeSock()
+        context = mock.Mock()
+        context.wrap_socket.return_value = fake
+        with mock.patch.object(common.socket, "create_connection",
+                               return_value=fake), \
+                mock.patch.object(common.ssl, "create_default_context",
+                                  return_value=context):
+            common._connect_via_proxy(
+                "http", "proxy", 8080, "api.example.invalid", 443,
+                {}, 10.0)
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn(b"Proxy-Authorization", sent[0])
+        self.assertNotIn(b"pass", sent[0])
+
+    def run_body(self, response):
+        from unittest import mock
+
+        class Sock:
+            def __init__(self):
+                self._data = response
+
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                data, self._data = self._data, b""
+                return data
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common, "_open_socket",
+                               return_value=Sock()):
+            return common.http_transport("https://api.example.invalid/x", {})
+
+    def test_content_length_short_fails(self):
+        with self.assertRaises(FetchError):
+            self.run_body(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+                          b"\r\nabc")
+
+    def test_content_length_excess_fails(self):
+        with self.assertRaises(FetchError):
+            self.run_body(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                          b"\r\nabcde")
+
+    def test_content_length_zero_and_exact_ok(self):
+        status, _h, body = self.run_body(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        self.assertEqual((status, body), (200, b""))
+        status, _h, body = self.run_body(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+        self.assertEqual((status, body), (200, b"abc"))

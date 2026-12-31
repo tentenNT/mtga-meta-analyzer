@@ -184,18 +184,30 @@ def _read_body(sock, headers, prefix, deadline, clock, url, read_timeout):
     last_data = [clock()]
     length = headers.get("content-length")
     expected = int(length) if length and length.isdigit() else None
+    if expected is not None and expected > MAX_RESPONSE_BYTES:
+        raise FetchError(
+            f"応答本文が上限 {MAX_RESPONSE_BYTES} バイトを超えました: {url}")
+    if expected is not None and total > expected:
+        raise FetchError(
+            f"応答本文がContent-Length（{expected}バイト）を超えています: {url}")
     while expected is None or total < expected:
         data = _recv_some(sock, deadline, clock, url, read_timeout, last_data)
         if not data:
             break
         chunks.append(data)
         total += len(data)
+        if expected is not None and total > expected:
+            raise FetchError(
+                f"応答本文がContent-Length（{expected}バイト）を"
+                f"超えています: {url}")
         if total > MAX_RESPONSE_BYTES:
             raise FetchError(
                 f"応答本文が上限 {MAX_RESPONSE_BYTES} バイトを超えました: {url}")
     body = b"".join(chunks)
-    if expected is not None:
-        body = body[:expected]
+    if expected is not None and len(body) != expected:
+        raise FetchError(
+            f"応答本文がContent-Length（{expected}バイト）と"
+            f"一致しません（{len(body)}バイト受信）: {url}")
     if "chunked" in headers.get("transfer-encoding", "").lower():
         body = _decode_chunked(body, url)
     return body
@@ -277,9 +289,13 @@ def _open_socket(url, connect_timeout, deadline, clock):
             tunnel_headers["Proxy-Authorization"] = "Basic " + base64.b64encode(
                 credentials.encode()).decode("ascii")
         # フォールバックは http -> https の方向だけ。https表記では
-        # TLS失敗時に平文へ降格させず、そのまま停止する
-        schemes = (["http", "https"] if proxy_parts.scheme == "http"
-                   else ["https"])
+        # TLS失敗時に平文へ降格させず、そのまま停止する。
+        # 認証情報がある場合は平文CONNECTを一切試さず、https方式
+        # だけを使う（http表記で実態がTLSのプロキシの救済にもなる）。
+        if proxy_parts.scheme == "https" or tunnel_headers:
+            schemes = ["https"]
+        else:
+            schemes = ["http", "https"]
         last_error = None
         for scheme in schemes:
             remaining = _remaining(deadline, clock, url)
