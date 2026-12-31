@@ -1,0 +1,868 @@
+import base64
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import common
+import fetch as fetch_mod
+import report as report_mod
+from common import FetchError
+
+NOW = datetime(2026, 12, 31, 4, 0, tzinfo=timezone.utc)
+
+PERIODS = [
+    {"id": 775, "event_name": "Ladder",
+     "start_ts": "2026-11-10T16:00:00+00:00", "end_ts": None},
+    {"id": 776, "event_name": "Traditional_Ladder",
+     "start_ts": "2026-11-10T16:00:00+00:00", "end_ts": None},
+]
+ARCHETYPES = [
+    {"primary_tag_group_id": 176, "stats": {"all": {
+        "avg_seconds": 439, "total_matches": 83818, "winrate": 55.64}}},
+    {"primary_tag_group_id": 999, "stats": {"all": {
+        "avg_seconds": 200, "total_matches": 500, "winrate": 50.0}}},
+]
+SITEMAP = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+    "<url><loc>https://example.invalid/constructed/standard/"
+    "archetypes/176/azorius-control</loc></url></urlset>"
+).encode()
+
+
+def json_body(obj):
+    return json.dumps(obj).encode()
+
+
+class FakeTransport:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def __call__(self, url, headers, **kwargs):
+        self.kwargs = kwargs
+        self.calls.append(url)
+        status, headers_out, body = self.responses.pop(0)
+        return status, headers_out, body
+
+
+def ok(body, content_type="application/json"):
+    return (200, {"content-type": content_type}, body)
+
+
+def make_fetcher(transport):
+    sleeps = []
+    fetcher = common.Fetcher(transport=transport, sleep=sleeps.append,
+                             clock=lambda: 0.0, wall=lambda: NOW)
+    return fetcher, sleeps
+
+
+def fetch_args(data_dir, **overrides):
+    args = SimpleNamespace(event="Ladder", period=None, rank="ALL",
+                           force=False, data_dir=str(data_dir))
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+class FetcherTest(unittest.TestCase):
+    def test_202_retries_then_success(self):
+        transport = FakeTransport([
+            (202, {}, b""), (202, {}, b""), ok(b"[]")])
+        fetcher, sleeps = make_fetcher(transport)
+        status, _h, _b = fetcher.get("https://example.invalid/x")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(transport.calls), 3)
+        self.assertIn(15, sleeps)
+        self.assertIn(30, sleeps)
+
+    def test_202_attempt_limit(self):
+        transport = FakeTransport([(202, {}, b"")] * 5)
+        fetcher, _s = make_fetcher(transport)
+        with self.assertRaises(FetchError):
+            fetcher.get("https://example.invalid/x")
+        self.assertEqual(len(transport.calls), 5)
+
+    def test_403_and_429_stop_immediately(self):
+        for status in (403, 429):
+            transport = FakeTransport([(status, {}, b"")])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError) as ctx:
+                fetcher.get("https://example.invalid/x")
+            self.assertEqual(ctx.exception.status, status)
+            self.assertEqual(len(transport.calls), 1)
+
+    def test_retry_after_longer_than_default(self):
+        transport = FakeTransport([
+            (202, {"retry-after": "90"}, b""), ok(b"[]")])
+        fetcher, sleeps = make_fetcher(transport)
+        fetcher.get("https://example.invalid/x")
+        self.assertIn(90.0, sleeps)
+
+    def test_retry_after_beyond_deadline_fails_without_waiting(self):
+        transport = FakeTransport([
+            (202, {"retry-after": "3600"}, b"")])
+        fetcher, sleeps = make_fetcher(transport)
+        with self.assertRaises(FetchError):
+            fetcher.get("https://example.invalid/x")
+        self.assertNotIn(3600.0, sleeps)
+
+    def test_retry_after_http_date(self):
+        wait = common.parse_retry_after(
+            "Thu, 31 Dec 2026 04:01:00 GMT", now=NOW)
+        self.assertEqual(wait, 60.0)
+
+
+class ValidationTest(unittest.TestCase):
+    def test_empty_and_broken_json_fail(self):
+        with self.assertRaises(FetchError):
+            common.parse_json_body(b"", {}, "x")
+        with self.assertRaises(FetchError):
+            common.parse_json_body(b"{broken", {}, "x")
+
+    def test_archetypes_structure(self):
+        with self.assertRaises(FetchError):
+            common.validate_archetypes([])
+        with self.assertRaises(FetchError):
+            common.validate_archetypes([{"primary_tag_group_id": 1}])
+        zero = [{"primary_tag_group_id": 1, "stats": {"all": {
+            "avg_seconds": 1, "total_matches": 0, "winrate": 50.0}}}]
+        with self.assertRaises(FetchError):
+            common.validate_archetypes(zero)
+
+    def test_unknown_fields_are_kept(self):
+        data = [dict(ARCHETYPES[0], future_field={"x": 1})]
+        self.assertEqual(common.validate_archetypes(data), data)
+
+    def test_period_event_mismatch(self):
+        with self.assertRaises(FetchError):
+            common.select_period(PERIODS, "Ladder", 776)
+        with self.assertRaises(FetchError):
+            common.select_period(PERIODS, "Ladder", 12345)
+        self.assertEqual(
+            common.select_period(PERIODS, "Ladder", None)["id"], 775)
+
+    def test_non_utf8_body_roundtrip_and_hash(self):
+        body = '{"name": "caf\\u00e9"}'.encode("iso-8859-1").replace(
+            b"\\u00e9", "é".encode("iso-8859-1"))
+        headers = {"content-type": "application/json; charset=iso-8859-1"}
+        data, charset, assumed = common.parse_json_body(body, headers, "x")
+        self.assertEqual(data["name"], "café")
+        self.assertFalse(assumed)
+        record = common.make_response_record(200, headers, body, charset, assumed)
+        restored = base64.b64decode(record["raw_body_base64"])
+        self.assertEqual(restored, body)
+        self.assertEqual(hashlib.sha256(body).hexdigest(), record["sha256"])
+
+    def test_undecodable_body_fails(self):
+        with self.assertRaises(FetchError):
+            common.decode_body(b"\xff\xfe", {"content-type": "text/plain; charset=utf-8"})
+
+
+class IntervalTest(unittest.TestCase):
+    def test_wilson_known_value(self):
+        low, high = common.wilson_interval(50, 100)
+        self.assertAlmostEqual(low, 0.4038, places=3)
+        self.assertAlmostEqual(high, 0.5962, places=3)
+
+    def test_approx_interval_covers_candidates(self):
+        result = common.approx_interval_from_rounded(Decimal("55.64"), 83818)
+        self.assertIsNotNone(result)
+        low, high, candidates = result
+        self.assertGreater(candidates, 1)
+        self.assertLess(low, 0.5564)
+        self.assertGreater(high, 0.5564)
+
+    def test_approx_interval_no_candidate(self):
+        # 試合数3で勝率55.64%に丸まる勝数は存在しない
+        self.assertIsNone(
+            common.approx_interval_from_rounded(Decimal("55.64"), 3))
+
+
+class FetchFlowTest(unittest.TestCase):
+    def run_fetch(self, data_dir, responses, **overrides):
+        transport = FakeTransport(responses)
+        fetcher, _s = make_fetcher(transport)
+        path, reused = fetch_mod.fetch_snapshot(
+            fetch_args(data_dir, **overrides), fetcher=fetcher, now=NOW)
+        return path, reused, transport
+
+    def full_responses(self):
+        return [ok(json_body(PERIODS)), ok(json_body(ARCHETYPES)),
+                ok(SITEMAP, "text/xml")]
+
+    def test_fetch_saves_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, reused, _t = self.run_fetch(tmp, self.full_responses())
+            self.assertFalse(reused)
+            snap = common.load_snapshot(path)
+            self.assertEqual(snap["query"]["period_id"], 775)
+            self.assertEqual(
+                sorted(snap["responses"]),
+                ["archetypes", "meta_periods", "sitemap"])
+            self.assertIn("archetypes", snap["requests"])
+
+    def test_refetch_within_six_hours_reuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _r, _t = self.run_fetch(tmp, self.full_responses())
+            path2, reused, transport = self.run_fetch(
+                tmp, [ok(json_body(PERIODS))])
+            self.assertTrue(reused)
+            self.assertEqual(path, path2)
+            self.assertEqual(len(transport.calls), 1)
+
+    def test_failure_keeps_existing_snapshot_and_records_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _r, _t = self.run_fetch(tmp, self.full_responses())
+            before = Path(path).read_bytes()
+            transport = FakeTransport([
+                ok(json_body(PERIODS)), (403, {}, b"")])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp, force=True),
+                    fetcher=fetcher, now=NOW + timedelta(hours=7))
+            self.assertEqual(Path(path).read_bytes(), before)
+            state = common.load_state(tmp)
+            self.assertEqual(state["last_failure"]["status"], 403)
+            # 失敗後6時間以内は抑止される
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp), fetcher=fetcher,
+                    now=NOW + timedelta(hours=8))
+
+    def test_force_within_sixty_seconds_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_fetch(tmp, self.full_responses())
+            transport = FakeTransport([])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp, force=True), fetcher=fetcher,
+                    now=NOW + timedelta(seconds=30))
+            self.assertEqual(transport.calls, [])
+
+    def test_lock_blocks_concurrent_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".fetch.lock").write_text("")
+            transport = FakeTransport([])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp), fetcher=fetcher, now=NOW)
+
+
+class ReportTest(unittest.TestCase):
+    def test_report_rows_and_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([
+                ok(json_body(PERIODS)), ok(json_body(ARCHETYPES)),
+                ok(SITEMAP, "text/xml")])
+            fetcher, _s = make_fetcher(transport)
+            path, _r = fetch_mod.fetch_snapshot(
+                fetch_args(tmp), fetcher=fetcher, now=NOW)
+            report = report_mod.build_report(common.load_snapshot(path))
+            self.assertEqual(report["total_matches"], 84318)
+            first = report["rows"][0]
+            self.assertEqual(first["name"], "Azorius Control")
+            self.assertAlmostEqual(first["usage_percent"], 99.41, places=2)
+            self.assertTrue(report["rows"][1]["reference_only"])
+            text = report_mod.render_text(report, top=20, min_games=0)
+            self.assertIn("取得できたアーキタイプ内での割合", text)
+            self.assertIn("近似区間", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class ReviewFixTest(unittest.TestCase):
+    def test_cooldown_survives_blocked_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([
+                ok(json_body(PERIODS)), (403, {}, b"")])
+            fetcher, _s = make_fetcher(transport)
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp), fetcher=fetcher, now=NOW)
+            for hours in (1, 2, 5):
+                with self.assertRaises(FetchError):
+                    fetch_mod.fetch_snapshot(
+                        fetch_args(tmp), fetcher=fetcher,
+                        now=NOW + timedelta(hours=hours))
+            state = common.load_state(tmp)
+            self.assertEqual(state["last_failure"]["status"], 403)
+
+    def test_nan_and_infinity_rejected(self):
+        for body in (b'[{"x": NaN}]', b'[{"x": Infinity}]'):
+            with self.assertRaises(FetchError):
+                common.parse_json_body(body, {}, "x")
+
+    def test_bool_archetype_id_rejected(self):
+        data = [{"primary_tag_group_id": True, "stats": {"all": {
+            "avg_seconds": 1, "total_matches": 10, "winrate": 50.0}}}]
+        with self.assertRaises(FetchError):
+            common.validate_archetypes(data)
+
+    def test_retry_after_non_ascii_digit(self):
+        self.assertIsNone(common.parse_retry_after("²", now=NOW))
+
+
+
+def fake_proxy_conn(request_error=None):
+    """GETへ200応答を返すソケット代用品。"""
+    response = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: 2\r\n\r\n[]")
+
+    class FakeSock:
+        def __init__(self):
+            self.requests = 0
+            self.sent = b""
+            self._response = response
+
+        def sendall(self, data):
+            self.requests += 1
+            self.sent += data
+            if request_error:
+                raise request_error
+
+        def recv(self, _size):
+            data, self._response = self._response, b""
+            return data
+
+        def settimeout(self, _t):
+            pass
+
+        def close(self):
+            pass
+
+    return FakeSock()
+
+
+class ProxyAndDeadlineTest(unittest.TestCase):
+    def run_transport(self, proxy, connect_side_effect=None):
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, proxy_host, proxy_port, target_host,
+                         target_port, tunnel_headers, timeout, **kwargs):
+            calls.append((scheme, proxy_host, proxy_port,
+                          target_host, target_port))
+            if connect_side_effect:
+                result = connect_side_effect(scheme)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return fake_proxy_conn()
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": proxy}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            status, _h, _b = common.http_transport(
+                "https://api.example.invalid/x", {"User-Agent": "test"})
+        self.assertEqual(status, 200)
+        return calls
+
+    def test_http_proxy_scheme_used_first(self):
+        calls = self.run_transport("http://proxy.example:8080")
+        self.assertEqual(calls, [("http", "proxy.example", 8080,
+                                  "api.example.invalid", 443)])
+
+    def test_https_proxy_scheme_used_first(self):
+        calls = self.run_transport("https://proxy.example:8443")
+        self.assertEqual(calls[0][0], "https")
+        self.assertEqual(calls[0][2], 8443)
+
+    def test_unsupported_proxy_scheme_rejected(self):
+        from unittest import mock
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "socks5://proxy:1080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+
+    def test_scheme_mismatch_falls_back_once_before_get(self):
+        import http.client
+
+        def side_effect(scheme):
+            if scheme == "http":
+                return common._SchemeMismatchError("closed")
+            return fake_proxy_conn()
+
+        calls = self.run_transport("http://proxy.example:8080", side_effect)
+        self.assertEqual([c[0] for c in calls], ["http", "https"])
+
+    def test_no_resend_after_get_sent(self):
+        import http.client
+        from unittest import mock
+        calls = []
+        conn = fake_proxy_conn(
+            request_error=http.client.RemoteDisconnected("closed"))
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append(scheme)
+            return conn
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        self.assertEqual(calls, ["http"])  # 別方式で再送されない
+        self.assertEqual(conn.requests, 1)
+
+    def test_auth_failure_does_not_fall_back(self):
+        def side_effect(scheme):
+            return OSError("Tunnel connection failed: 407")
+
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append(scheme)
+            raise side_effect(scheme)
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        self.assertEqual(calls, ["http"])
+
+    def test_slow_body_aborted_at_deadline(self):
+        from unittest import mock
+        clock = [0.0]
+        reads = [0]
+        header = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"
+
+        class SlowSock:
+            def __init__(self):
+                self._header = header
+
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                reads[0] += 1
+                clock[0] += 100  # 読み取り間隔はタイムアウト未満でも進む
+                if self._header:
+                    data, self._header = self._header, b""
+                    return data
+                return b"x"
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common, "_open_socket",
+                               return_value=SlowSock()):
+            with self.assertRaises(FetchError):
+                common.http_transport(
+                    "https://api.example.invalid/x", {},
+                    deadline=600.0, clock=lambda: clock[0])
+        self.assertLessEqual(reads[0], 8)  # 期限到達で読み込みが止まる
+
+    def test_header_slow_drip_aborted_at_deadline(self):
+        from unittest import mock
+        clock = [0.0]
+
+        class DripSock:
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                clock[0] += 100
+                return b"X"  # ヘッダーが少量ずつ届き続ける
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common, "_open_socket",
+                               return_value=DripSock()):
+            with self.assertRaises(FetchError):
+                common.http_transport(
+                    "https://api.example.invalid/x", {},
+                    deadline=600.0, clock=lambda: clock[0])
+
+    def test_chunked_body_decoded(self):
+        from unittest import mock
+        response = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                    b"\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
+
+        class ChunkSock:
+            def __init__(self):
+                self._data = response
+
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                data, self._data = self._data, b""
+                return data
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common, "_open_socket",
+                               return_value=ChunkSock()):
+            status, _h, body = common.http_transport(
+                "https://api.example.invalid/x", {})
+        self.assertEqual((status, body), (200, b"abcde"))
+
+    def test_deadline_caps_timeouts_and_stops(self):
+        clock = [0.0]
+
+        def slow_transport(url, headers, connect_timeout, read_timeout,
+                           **kwargs):
+            self.assertLessEqual(connect_timeout, 600)
+            self.assertLessEqual(read_timeout, 600)
+            self.assertEqual(kwargs["deadline"], 600.0)
+            clock[0] += 601  # リクエスト処理で全体上限を超える
+            return 200, {}, b"[]"
+
+        fetcher = common.Fetcher(
+            transport=slow_transport, sleep=lambda s: None,
+            clock=lambda: clock[0], wall=lambda: NOW)
+        with self.assertRaises(FetchError):
+            fetcher.get("https://example.invalid/x")
+
+    def test_wait_then_deadline_check_before_next_request(self):
+        clock = [0.0]
+        calls = []
+
+        def transport(url, headers, connect_timeout, read_timeout, **kwargs):
+            calls.append(clock[0])
+            clock[0] += 500
+            return 202, {"retry-after": "90"}, b""
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        fetcher = common.Fetcher(
+            transport=transport, sleep=sleep,
+            clock=lambda: clock[0], wall=lambda: NOW)
+        with self.assertRaises(FetchError):
+            fetcher.get("https://example.invalid/x")
+        # 1回目(500秒)+待機90秒=590秒、2回目開始時点で残り10秒に制限され、
+        # 処理で上限を超えたら止まる。3回目は開始されない。
+        self.assertEqual(len(calls), 2)
+
+    def test_cli_rejects_negative_values(self):
+        parser = report_mod.build_parser()
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--top", "-1"])
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--min-games", "-5"])
+
+
+class DeadlineStagesTest(unittest.TestCase):
+    def test_deadline_already_exceeded_no_connect(self):
+        from unittest import mock
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy") as connect:
+            with self.assertRaises(FetchError):
+                common.http_transport(
+                    "https://api.example.invalid/x", {},
+                    deadline=100.0, clock=lambda: 200.0)
+        connect.assert_not_called()
+
+    def test_target_tls_failure_does_not_fall_back(self):
+        # CONNECT成功後の取得先TLS失敗は _SchemeMismatchError にならず
+        # そのまま失敗として伝わる
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append(scheme)
+            raise OSError("target TLS handshake failed")
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        self.assertEqual(calls, ["http"])
+
+    def test_real_response_read1_slow_stream(self):
+        # 実際のHTTPResponseで、少量ずつ届く本文をread1で読む形を確認する
+        import http.client
+        import io
+        clock = [0.0]
+
+        class SlowStream(io.RawIOBase):
+            def __init__(self):
+                self.data = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"
+                self.pos = 0
+
+            def readable(self):
+                return True
+
+            def readinto(self, b):
+                clock[0] += 10
+                if self.pos < len(self.data):
+                    chunk = self.data[self.pos:self.pos + 1]
+                    self.pos += 1
+                else:
+                    chunk = b"x"
+                b[:len(chunk)] = chunk
+                return len(chunk)
+
+        class FakeSock:
+            def makefile(self, mode):
+                return io.BufferedReader(SlowStream(), buffer_size=1)
+
+            def settimeout(self, _t):
+                pass
+
+        resp = http.client.HTTPResponse(FakeSock())
+        # ヘッダー読み込み自体も少量ずつ進むため、期限確認は本文側で行う
+        resp.begin()
+        reads = 0
+        with self.assertRaises(FetchError):
+            while True:
+                if clock[0] >= 600:
+                    raise FetchError("deadline")
+                chunk = resp.read1(65536)
+                reads += 1
+                if not chunk:
+                    break
+        self.assertGreater(reads, 0)
+
+
+class FallbackDistinctionTest(unittest.TestCase):
+    def run_with_connect_error(self, error):
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append(scheme)
+            raise error
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        return calls
+
+    def test_dns_failure_no_fallback(self):
+        import socket
+        calls = self.run_with_connect_error(socket.gaierror("dns"))
+        self.assertEqual(calls, ["http"])
+
+    def test_connection_refused_no_fallback(self):
+        calls = self.run_with_connect_error(ConnectionRefusedError("refused"))
+        self.assertEqual(calls, ["http"])
+
+    def test_timeout_no_fallback(self):
+        calls = self.run_with_connect_error(TimeoutError("timeout"))
+        self.assertEqual(calls, ["http"])
+
+
+class FallbackDirectionTest(unittest.TestCase):
+    def run_https_proxy(self, error):
+        import ssl
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append((scheme, kwargs.get("url"), args))
+            raise error
+
+        with mock.patch.object(
+                common.urllib.request, "getproxies",
+                return_value={"https": "https://user:pass@proxy:8443"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        return calls
+
+    def test_https_tls_error_no_downgrade(self):
+        import ssl
+        calls = self.run_https_proxy(ssl.SSLError("handshake failed"))
+        self.assertEqual([c[0] for c in calls], ["https"])
+
+    def test_https_cert_error_no_downgrade(self):
+        import ssl
+        calls = self.run_https_proxy(
+            ssl.SSLCertVerificationError("cert verify failed"))
+        self.assertEqual([c[0] for c in calls], ["https"])
+
+
+class ProxyAuthAndLengthTest(unittest.TestCase):
+    def test_http_proxy_with_credentials_uses_https_only(self):
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args, **kwargs):
+            calls.append(scheme)
+            return fake_proxy_conn()
+
+        with mock.patch.object(
+                common.urllib.request, "getproxies",
+                return_value={"https": "http://user:pass@proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            status, _h, _b = common.http_transport(
+                "https://api.example.invalid/x", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, ["https"])  # 平文CONNECTを試さない
+
+    def test_plain_connect_sends_no_auth_header(self):
+        # 実際の _connect_via_proxy とソケット送信を通す
+        from unittest import mock
+        sent = []
+
+        class FakeSock:
+            def __init__(self):
+                self._data = b"HTTP/1.1 200 OK\r\n\r\n"
+
+            def sendall(self, data):
+                sent.append(data)
+
+            def recv(self, _size):
+                data, self._data = self._data, b""
+                return data
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        fake = FakeSock()
+        context = mock.Mock()
+        context.wrap_socket.return_value = fake
+        with mock.patch.object(common.socket, "create_connection",
+                               return_value=fake), \
+                mock.patch.object(common.ssl, "create_default_context",
+                                  return_value=context):
+            common._connect_via_proxy(
+                "http", "proxy", 8080, "api.example.invalid", 443,
+                {}, 10.0)
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn(b"Proxy-Authorization", sent[0])
+        self.assertNotIn(b"pass", sent[0])
+
+    def run_body(self, response):
+        from unittest import mock
+
+        class Sock:
+            def __init__(self):
+                self._data = response
+
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                data, self._data = self._data, b""
+                return data
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common, "_open_socket",
+                               return_value=Sock()):
+            return common.http_transport("https://api.example.invalid/x", {})
+
+    def test_content_length_short_fails(self):
+        with self.assertRaises(FetchError):
+            self.run_body(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+                          b"\r\nabc")
+
+    def test_content_length_excess_fails(self):
+        with self.assertRaises(FetchError):
+            self.run_body(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                          b"\r\nabcde")
+
+    def test_content_length_zero_and_exact_ok(self):
+        status, _h, body = self.run_body(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        self.assertEqual((status, body), (200, b""))
+        status, _h, body = self.run_body(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+        self.assertEqual((status, body), (200, b"abc"))
+
+
+class PartialConnectResponseTest(unittest.TestCase):
+    def connect_with_response(self, response):
+        from unittest import mock
+
+        class Sock:
+            def __init__(self):
+                self._data = response
+
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                data, self._data = self._data, b""
+                return data
+
+            def settimeout(self, _t):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common.socket, "create_connection",
+                               return_value=Sock()):
+            return common._connect_via_proxy(
+                "http", "proxy", 8080, "api.example.invalid", 443,
+                {}, 10.0)
+
+    def test_zero_byte_disconnect_is_scheme_mismatch(self):
+        with self.assertRaises(common._SchemeMismatchError):
+            self.connect_with_response(b"")
+
+    def test_partial_status_line_is_not_scheme_mismatch(self):
+        with self.assertRaises(FetchError):
+            self.connect_with_response(b"HTTP/1.1 200")
+
+    def test_partial_header_is_not_scheme_mismatch(self):
+        with self.assertRaises(FetchError):
+            self.connect_with_response(
+                b"HTTP/1.1 200 OK\r\nProxy-Agent: x")
