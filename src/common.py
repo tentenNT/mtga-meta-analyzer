@@ -73,35 +73,73 @@ def parse_iso(text):
 
 # --- 通信層（差し替え可能） ---
 
-def http_transport(url, headers):
-    """1回のGET。戻り値は (status, headers辞書, bodyバイト列)。
-
-    ヘッダー名は小文字化する。本文は上限を超えたら打ち切って失敗にする。
-    """
+def _open_connection(url, headers, connect_timeout, read_timeout):
+    """接続して応答ヘッダーまで読む。戻り値は (接続, 応答)。"""
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https":
         raise FetchError(f"https以外のURLは取得しません: {url}")
-    proxy = urllib.request.getproxies().get("https")
-    no_proxy = urllib.request.proxy_bypass(parts.hostname)
-    if proxy and not no_proxy:
-        proxy_parts = urllib.parse.urlsplit(proxy)
-        conn = http.client.HTTPSConnection(
-            proxy_parts.hostname, proxy_parts.port or 8080,
-            timeout=CONNECT_TIMEOUT,
-        )
-        conn.set_tunnel(parts.hostname, parts.port or 443)
-    else:
-        conn = http.client.HTTPSConnection(
-            parts.hostname, parts.port or 443, timeout=CONNECT_TIMEOUT
-        )
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
+    proxy = urllib.request.getproxies().get("https")
+    attempts = []
+    if proxy and not urllib.request.proxy_bypass(parts.hostname):
+        proxy_parts = urllib.parse.urlsplit(proxy)
+        if proxy_parts.scheme not in ("http", "https") \
+                or not proxy_parts.hostname:
+            raise FetchError(
+                "未対応のプロキシURLです（http/https形式のみ）: "
+                + proxy_parts.scheme + "://...")
+        primary = (http.client.HTTPConnection
+                   if proxy_parts.scheme == "http"
+                   else http.client.HTTPSConnection)
+        fallback = (http.client.HTTPSConnection
+                    if proxy_parts.scheme == "http"
+                    else http.client.HTTPConnection)
+        default_port = 80 if proxy_parts.scheme == "http" else 443
+        tunnel_headers = {}
+        if proxy_parts.username:
+            credentials = urllib.parse.unquote(proxy_parts.username)
+            if proxy_parts.password:
+                credentials += ":" + urllib.parse.unquote(proxy_parts.password)
+            tunnel_headers["Proxy-Authorization"] = "Basic " + base64.b64encode(
+                credentials.encode()).decode("ascii")
+        # スキームどおりの方式を第一候補とし、接続自体が成立しなかった
+        # 場合だけもう一方を試す（スキーム表記と実態が違うプロキシ対策。
+        # CONNECTが成立する前の失敗なので、取得先への二重送信にはならない）。
+        for conn_class in (primary, fallback):
+            attempts.append((conn_class, proxy_parts.hostname,
+                             proxy_parts.port or default_port,
+                             (parts.hostname, parts.port or 443),
+                             tunnel_headers))
+    else:
+        attempts.append((http.client.HTTPSConnection, parts.hostname,
+                         parts.port or 443, None, {}))
+    last_error = None
+    for conn_class, host, port, tunnel, tunnel_headers in attempts:
+        conn = conn_class(host, port, timeout=connect_timeout)
+        try:
+            if tunnel:
+                conn.set_tunnel(tunnel[0], tunnel[1], headers=tunnel_headers)
+            conn.request("GET", path, headers=headers)
+            if conn.sock is not None:
+                conn.sock.settimeout(read_timeout)
+            return conn, conn.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            last_error = exc
+            conn.close()
+    raise FetchError(f"通信に失敗しました: {url} ({last_error})")
+
+
+def http_transport(url, headers, connect_timeout=CONNECT_TIMEOUT,
+                   read_timeout=READ_TIMEOUT):
+    """1回のGET。戻り値は (status, headers辞書, bodyバイト列)。
+
+    ヘッダー名は小文字化する。本文は上限を超えたら打ち切って失敗にする。
+    プロキシは環境変数に従い、プロキシURLのスキームで接続方式を切り替える。
+    """
+    conn, resp = _open_connection(url, headers, connect_timeout, read_timeout)
     try:
-        conn.request("GET", path, headers=headers)
-        if conn.sock is not None:
-            conn.sock.settimeout(READ_TIMEOUT)
-        resp = conn.getresponse()
         chunks = []
         total = 0
         while True:
@@ -170,8 +208,20 @@ class Fetcher:
         headers = {"User-Agent": user_agent(), "Accept": "application/json, text/xml"}
         for attempt in range(1, MAX_202_ATTEMPTS + 1):
             self._wait_interval()
+            remaining = self.deadline - self.clock()
+            if remaining <= 0:
+                raise FetchError(
+                    "全体上限（10分）を超えたため止めます: " + url)
             self.last_request_at = self.clock()
-            status, resp_headers, body = self.transport(url, headers)
+            status, resp_headers, body = self.transport(
+                url, headers,
+                connect_timeout=min(CONNECT_TIMEOUT, remaining),
+                read_timeout=min(READ_TIMEOUT, remaining),
+            )
+            if self.clock() > self.deadline:
+                raise FetchError(
+                    "リクエスト処理を含めて全体上限（10分）を"
+                    "超えたため止めます: " + url)
             if status == 200:
                 return status, resp_headers, body
             if status in (403, 429):

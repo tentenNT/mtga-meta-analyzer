@@ -13,6 +13,20 @@ import common
 from common import FetchError
 
 
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("1以上を指定してください")
+    return number
+
+
+def non_negative_int(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("0以上を指定してください")
+    return number
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="スナップショットからアーキタイプ一覧を出す")
@@ -21,8 +35,8 @@ def build_parser():
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--event", default=None)
     parser.add_argument("--rank", default=None)
-    parser.add_argument("--top", type=int, default=20)
-    parser.add_argument("--min-games", type=int, default=0)
+    parser.add_argument("--top", type=positive_int, default=20)
+    parser.add_argument("--min-games", type=non_negative_int, default=0)
     parser.add_argument("--json", action="store_true", dest="as_json")
     return parser
 
