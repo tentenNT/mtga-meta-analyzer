@@ -316,66 +316,72 @@ class ReviewFixTest(unittest.TestCase):
         self.assertIsNone(common.parse_retry_after("²", now=NOW))
 
 
+
+def fake_proxy_conn(request_error=None):
+    class FakeResponse:
+        status = 200
+
+        def read(self, _size):
+            return b""
+
+        def getheaders(self):
+            return [("Content-Type", "application/json")]
+
+    class FakeConn:
+        def __init__(self):
+            self.sock = None
+            self.requests = 0
+
+        def request(self, method, path, headers=None):
+            self.requests += 1
+            if request_error:
+                raise request_error
+
+        def getresponse(self):
+            return FakeResponse()
+
+        def close(self):
+            pass
+
+    return FakeConn()
+
+
 class ProxyAndDeadlineTest(unittest.TestCase):
-    def run_transport(self, proxy):
-        import http.client
+    def run_transport(self, proxy, connect_side_effect=None):
         from unittest import mock
+        calls = []
 
-        made = {}
-
-        class FakeResponse:
-            status = 200
-
-            def read(self, _size):
-                return b""
-
-            def getheaders(self):
-                return [("Content-Type", "application/json")]
-
-        def fake_conn(kind):
-            class FakeConn:
-                def __init__(self, host, port, timeout=None):
-                    made.update(kind=kind, host=host, port=port,
-                                timeout=timeout)
-                    self.sock = None
-
-                def set_tunnel(self, host, port, headers=None):
-                    made.update(tunnel=(host, port), tunnel_headers=headers)
-
-                def request(self, method, path, headers=None):
-                    made.update(method=method, path=path)
-
-                def getresponse(self):
-                    return FakeResponse()
-
-                def close(self):
-                    pass
-
-            return FakeConn
+        def fake_connect(scheme, proxy_host, proxy_port, target_host,
+                         target_port, tunnel_headers, timeout):
+            calls.append((scheme, proxy_host, proxy_port,
+                          target_host, target_port))
+            if connect_side_effect:
+                result = connect_side_effect(scheme)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return fake_proxy_conn()
 
         with mock.patch.object(common.urllib.request, "getproxies",
                                return_value={"https": proxy}), \
                 mock.patch.object(common.urllib.request, "proxy_bypass",
                                   return_value=False), \
-                mock.patch.object(http.client, "HTTPConnection",
-                                  fake_conn("http")), \
-                mock.patch.object(http.client, "HTTPSConnection",
-                                  fake_conn("https")):
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
             status, _h, _b = common.http_transport(
                 "https://api.example.invalid/x", {"User-Agent": "test"})
         self.assertEqual(status, 200)
-        return made
+        return calls
 
-    def test_http_proxy_uses_http_connection_with_tunnel(self):
-        made = self.run_transport("http://proxy.example:8080")
-        self.assertEqual(made["kind"], "http")
-        self.assertEqual(made["host"], "proxy.example")
-        self.assertEqual(made["tunnel"], ("api.example.invalid", 443))
+    def test_http_proxy_scheme_used_first(self):
+        calls = self.run_transport("http://proxy.example:8080")
+        self.assertEqual(calls, [("http", "proxy.example", 8080,
+                                  "api.example.invalid", 443)])
 
-    def test_https_proxy_uses_https_connection_with_tunnel(self):
-        made = self.run_transport("https://proxy.example:8443")
-        self.assertEqual(made["kind"], "https")
-        self.assertEqual(made["tunnel"], ("api.example.invalid", 443))
+    def test_https_proxy_scheme_used_first(self):
+        calls = self.run_transport("https://proxy.example:8443")
+        self.assertEqual(calls[0][0], "https")
+        self.assertEqual(calls[0][2], 8443)
 
     def test_unsupported_proxy_scheme_rejected(self):
         from unittest import mock
@@ -386,12 +392,110 @@ class ProxyAndDeadlineTest(unittest.TestCase):
             with self.assertRaises(FetchError):
                 common.http_transport("https://api.example.invalid/x", {})
 
+    def test_scheme_mismatch_falls_back_once_before_get(self):
+        import http.client
+
+        def side_effect(scheme):
+            if scheme == "http":
+                return http.client.RemoteDisconnected("closed")
+            return fake_proxy_conn()
+
+        calls = self.run_transport("http://proxy.example:8080", side_effect)
+        self.assertEqual([c[0] for c in calls], ["http", "https"])
+
+    def test_no_resend_after_get_sent(self):
+        import http.client
+        from unittest import mock
+        calls = []
+        conn = fake_proxy_conn(
+            request_error=http.client.RemoteDisconnected("closed"))
+
+        def fake_connect(scheme, *args):
+            calls.append(scheme)
+            return conn
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        self.assertEqual(calls, ["http"])  # 別方式で再送されない
+        self.assertEqual(conn.requests, 1)
+
+    def test_auth_failure_does_not_fall_back(self):
+        def side_effect(scheme):
+            return OSError("Tunnel connection failed: 407")
+
+        from unittest import mock
+        calls = []
+
+        def fake_connect(scheme, *args):
+            calls.append(scheme)
+            raise side_effect(scheme)
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={"https": "http://proxy:8080"}), \
+                mock.patch.object(common.urllib.request, "proxy_bypass",
+                                  return_value=False), \
+                mock.patch.object(common, "_connect_via_proxy",
+                                  side_effect=fake_connect):
+            with self.assertRaises(FetchError):
+                common.http_transport("https://api.example.invalid/x", {})
+        self.assertEqual(calls, ["http"])
+
+    def test_slow_body_aborted_at_deadline(self):
+        import http.client
+        from unittest import mock
+        clock = [0.0]
+        reads = [0]
+
+        class SlowResponse:
+            status = 200
+
+            def read(self, _size):
+                reads[0] += 1
+                clock[0] += 100  # 読み取り間隔はタイムアウト未満でも進む
+                return b"x"
+
+            def getheaders(self):
+                return []
+
+        class FakeConn:
+            def __init__(self, host, port, timeout=None):
+                self.sock = None
+
+            def connect(self):
+                pass
+
+            def request(self, method, path, headers=None):
+                pass
+
+            def getresponse(self):
+                return SlowResponse()
+
+            def close(self):
+                pass
+
+        with mock.patch.object(common.urllib.request, "getproxies",
+                               return_value={}), \
+                mock.patch.object(http.client, "HTTPSConnection", FakeConn):
+            with self.assertRaises(FetchError):
+                common.http_transport(
+                    "https://api.example.invalid/x", {},
+                    deadline=600.0, clock=lambda: clock[0])
+        self.assertLessEqual(reads[0], 7)  # 期限到達で読み込みが止まる
+
     def test_deadline_caps_timeouts_and_stops(self):
         clock = [0.0]
 
-        def slow_transport(url, headers, connect_timeout, read_timeout):
+        def slow_transport(url, headers, connect_timeout, read_timeout,
+                           **kwargs):
             self.assertLessEqual(connect_timeout, 600)
             self.assertLessEqual(read_timeout, 600)
+            self.assertEqual(kwargs["deadline"], 600.0)
             clock[0] += 601  # リクエスト処理で全体上限を超える
             return 200, {}, b"[]"
 
@@ -405,7 +509,7 @@ class ProxyAndDeadlineTest(unittest.TestCase):
         clock = [0.0]
         calls = []
 
-        def transport(url, headers, connect_timeout, read_timeout):
+        def transport(url, headers, connect_timeout, read_timeout, **kwargs):
             calls.append(clock[0])
             clock[0] += 500
             return 202, {"retry-after": "90"}, b""
@@ -428,54 +532,3 @@ class ProxyAndDeadlineTest(unittest.TestCase):
             parser.parse_args(["--top", "-1"])
         with self.assertRaises(SystemExit):
             parser.parse_args(["--min-games", "-5"])
-
-
-class ProxyFallbackTest(unittest.TestCase):
-    def test_scheme_mismatch_falls_back_once(self):
-        import http.client
-        from unittest import mock
-
-        kinds = []
-
-        class FakeResponse:
-            status = 200
-
-            def read(self, _size):
-                return b""
-
-            def getheaders(self):
-                return []
-
-        def fake_conn(kind, fail):
-            class FakeConn:
-                def __init__(self, host, port, timeout=None):
-                    kinds.append(kind)
-                    self.sock = None
-
-                def set_tunnel(self, host, port, headers=None):
-                    pass
-
-                def request(self, method, path, headers=None):
-                    if fail:
-                        raise http.client.RemoteDisconnected("closed")
-
-                def getresponse(self):
-                    return FakeResponse()
-
-                def close(self):
-                    pass
-
-            return FakeConn
-
-        with mock.patch.object(common.urllib.request, "getproxies",
-                               return_value={"https": "http://proxy:8080"}), \
-                mock.patch.object(common.urllib.request, "proxy_bypass",
-                                  return_value=False), \
-                mock.patch.object(http.client, "HTTPConnection",
-                                  fake_conn("http", True)), \
-                mock.patch.object(http.client, "HTTPSConnection",
-                                  fake_conn("https", False)):
-            status, _h, _b = common.http_transport(
-                "https://api.example.invalid/x", {})
-        self.assertEqual(status, 200)
-        self.assertEqual(kinds, ["http", "https"])

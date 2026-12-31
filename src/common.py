@@ -10,6 +10,8 @@ import http.client
 import json
 import math
 import os
+import socket
+import ssl
 import re
 import time
 import urllib.parse
@@ -73,8 +75,48 @@ def parse_iso(text):
 
 # --- 通信層（差し替え可能） ---
 
+def _connect_via_proxy(scheme, proxy_host, proxy_port, target_host,
+                       target_port, tunnel_headers, timeout):
+    """CONNECTトンネルを確立し、取得先とのTLS接続済み接続を返す。
+
+    scheme はプロキシ自体への接続方式。http なら平文でCONNECTし、
+    https ならプロキシとTLSを張ってからCONNECTする。どちらの場合も
+    トンネル内では取得先とTLSを張る。GETはまだ送信していない。
+    """
+    sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    try:
+        context = ssl.create_default_context()
+        if scheme == "https":
+            sock = context.wrap_socket(sock, server_hostname=proxy_host)
+        lines = [f"CONNECT {target_host}:{target_port} HTTP/1.1",
+                 f"Host: {target_host}:{target_port}"]
+        lines += [f"{k}: {v}" for k, v in tunnel_headers.items()]
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        status = response.status
+        response.close()
+        if status != 200:
+            raise OSError(f"Tunnel connection failed: {status}")
+        sock = context.wrap_socket(sock, server_hostname=target_host)
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+    conn = http.client.HTTPConnection(target_host, target_port,
+                                      timeout=timeout)
+    conn.sock = sock
+    return conn
+
+
 def _open_connection(url, headers, connect_timeout, read_timeout):
-    """接続して応答ヘッダーまで読む。戻り値は (接続, 応答)。"""
+    """接続して応答ヘッダーまで読む。戻り値は (接続, 応答)。
+
+    プロキシ方式のフォールバックは、GET送信前の接続確立失敗だけに限る。
+    認証失敗（CONNECTへの応答あり）と証明書検証失敗では再試行しない。
+    """
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https":
         raise FetchError(f"https以外のURLは取得しません: {url}")
@@ -82,7 +124,7 @@ def _open_connection(url, headers, connect_timeout, read_timeout):
     if parts.query:
         path += "?" + parts.query
     proxy = urllib.request.getproxies().get("https")
-    attempts = []
+    conn = None
     if proxy and not urllib.request.proxy_bypass(parts.hostname):
         proxy_parts = urllib.parse.urlsplit(proxy)
         if proxy_parts.scheme not in ("http", "https") \
@@ -90,12 +132,6 @@ def _open_connection(url, headers, connect_timeout, read_timeout):
             raise FetchError(
                 "未対応のプロキシURLです（http/https形式のみ）: "
                 + proxy_parts.scheme + "://...")
-        primary = (http.client.HTTPConnection
-                   if proxy_parts.scheme == "http"
-                   else http.client.HTTPSConnection)
-        fallback = (http.client.HTTPSConnection
-                    if proxy_parts.scheme == "http"
-                    else http.client.HTTPConnection)
         default_port = 80 if proxy_parts.scheme == "http" else 443
         tunnel_headers = {}
         if proxy_parts.username:
@@ -104,45 +140,71 @@ def _open_connection(url, headers, connect_timeout, read_timeout):
                 credentials += ":" + urllib.parse.unquote(proxy_parts.password)
             tunnel_headers["Proxy-Authorization"] = "Basic " + base64.b64encode(
                 credentials.encode()).decode("ascii")
-        # スキームどおりの方式を第一候補とし、接続自体が成立しなかった
-        # 場合だけもう一方を試す（スキーム表記と実態が違うプロキシ対策。
-        # CONNECTが成立する前の失敗なので、取得先への二重送信にはならない）。
-        for conn_class in (primary, fallback):
-            attempts.append((conn_class, proxy_parts.hostname,
-                             proxy_parts.port or default_port,
-                             (parts.hostname, parts.port or 443),
-                             tunnel_headers))
+        # スキーム表記と実態が違うプロキシ対策として、接続確立に
+        # 失敗した場合だけもう一方の方式を試す。GET送信後は再送しない。
+        schemes = [proxy_parts.scheme,
+                   "https" if proxy_parts.scheme == "http" else "http"]
+        last_error = None
+        for scheme in schemes:
+            try:
+                conn = _connect_via_proxy(
+                    scheme, proxy_parts.hostname,
+                    proxy_parts.port or default_port,
+                    parts.hostname, parts.port or 443,
+                    tunnel_headers, connect_timeout)
+                break
+            except ssl.SSLCertVerificationError as exc:
+                raise FetchError(
+                    f"通信に失敗しました: {url} ({exc})") from exc
+            except (OSError, http.client.HTTPException) as exc:
+                if str(exc).startswith("Tunnel connection failed"):
+                    # CONNECTへの応答（認証失敗など）は方式変更で直らない
+                    raise FetchError(
+                        f"通信に失敗しました: {url} ({exc})") from exc
+                last_error = exc
+        if conn is None:
+            raise FetchError(f"通信に失敗しました: {url} ({last_error})")
     else:
-        attempts.append((http.client.HTTPSConnection, parts.hostname,
-                         parts.port or 443, None, {}))
-    last_error = None
-    for conn_class, host, port, tunnel, tunnel_headers in attempts:
-        conn = conn_class(host, port, timeout=connect_timeout)
+        conn = http.client.HTTPSConnection(
+            parts.hostname, parts.port or 443, timeout=connect_timeout)
         try:
-            if tunnel:
-                conn.set_tunnel(tunnel[0], tunnel[1], headers=tunnel_headers)
-            conn.request("GET", path, headers=headers)
-            if conn.sock is not None:
-                conn.sock.settimeout(read_timeout)
-            return conn, conn.getresponse()
+            conn.connect()
         except (OSError, http.client.HTTPException) as exc:
-            last_error = exc
             conn.close()
-    raise FetchError(f"通信に失敗しました: {url} ({last_error})")
+            raise FetchError(f"通信に失敗しました: {url} ({exc})") from exc
+    try:
+        conn.request("GET", path, headers=headers)
+        if conn.sock is not None:
+            conn.sock.settimeout(read_timeout)
+        return conn, conn.getresponse()
+    except (OSError, http.client.HTTPException) as exc:
+        conn.close()
+        raise FetchError(f"通信に失敗しました: {url} ({exc})") from exc
 
 
 def http_transport(url, headers, connect_timeout=CONNECT_TIMEOUT,
-                   read_timeout=READ_TIMEOUT):
+                   read_timeout=READ_TIMEOUT, deadline=None,
+                   clock=time.monotonic):
     """1回のGET。戻り値は (status, headers辞書, bodyバイト列)。
 
     ヘッダー名は小文字化する。本文は上限を超えたら打ち切って失敗にする。
     プロキシは環境変数に従い、プロキシURLのスキームで接続方式を切り替える。
+    deadline（clockと同じ単調時計の絶対期限）があれば、本文読み込み中も
+    確認して到達時点で中止する。
     """
     conn, resp = _open_connection(url, headers, connect_timeout, read_timeout)
     try:
         chunks = []
         total = 0
         while True:
+            if deadline is not None:
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    raise FetchError(
+                        "全体上限（10分）に達したため本文の読み込みを"
+                        f"中止します: {url}")
+                if conn.sock is not None:
+                    conn.sock.settimeout(min(read_timeout, remaining))
             chunk = resp.read(65536)
             if not chunk:
                 break
@@ -217,6 +279,8 @@ class Fetcher:
                 url, headers,
                 connect_timeout=min(CONNECT_TIMEOUT, remaining),
                 read_timeout=min(READ_TIMEOUT, remaining),
+                deadline=self.deadline,
+                clock=self.clock,
             )
             if self.clock() > self.deadline:
                 raise FetchError(
