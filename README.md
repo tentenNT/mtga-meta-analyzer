@@ -4,7 +4,7 @@ MTG Arenaのスタンダード環境（アーキタイプの使用率、勝率�
 解析する道具。仕様は [SPEC.md](SPEC.md) を参照。
 
 現在の実装範囲は、無料で取得できる範囲、すなわちBo1（Ladder）・全ランクの
-アーキタイプ集計の取得と一覧表示まで。メタ期間は現在期間を既定とし、
+アーキタイプ集計の取得、一覧表示、期間比較まで。メタ期間は現在期間を既定とし、
 期間IDの指定もできる。Bo3（Traditional_Ladder）のアーキタイプ集計は
 情報源のプレミアム限定のため無料経路では取得できず、指定すると
 通信せずに理由を表示して止まる。既存のBo3スナップショットがあれば
@@ -21,6 +21,11 @@ python3 src/fetch.py --period 775
 python3 src/report.py --top 20
 python3 src/report.py --event Ladder --period 775
 python3 src/report.py --json
+
+# 2つのスナップショットを比較する（通信しない）
+python3 src/compare.py --old-period 775 --new-period 800
+python3 src/compare.py data/snapshots/<旧>.json data/snapshots/<新>.json
+python3 src/compare.py --old-period 775 --new-period 800 --json
 ```
 
 取得中は進捗（各経路の取得開始、HTTP 202待機、再利用の旨）が
