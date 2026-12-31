@@ -19,6 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common
 from common import FetchError
 
+RANK_BAND_NAMES = {"b": "Bronze", "s": "Silver", "g": "Gold",
+                   "p": "Platinum"}
+
 
 def build_parser():
     parser = argparse.ArgumentParser(
@@ -32,8 +35,8 @@ def build_parser():
                         help="対象ボード（既定: main）")
     parser.add_argument("--rank-band", default=None,
                         choices=["b", "s", "g", "p"],
-                        help="rs のランク帯で絞る（b/s/g/p）。"
-                             "試合数加重もその帯だけで計算する")
+                        help="rs のランク帯で絞る（b=Bronze、s=Silver、g=Gold、"
+                             "p=Platinum）。試合数加重もその帯だけで計算する")
     parser.add_argument("--top", type=int, default=30)
     parser.add_argument("--card-db", default=None,
                         help="mtg-card-db のSQLite（日本語名表示用、任意）")
@@ -181,7 +184,7 @@ def render_text(report, top, japanese):
         f"取得 {report['fetched_at']} / {report['event']} / "
         f"期間 {report['period_id']} / デッキランク帯 {report['decks_rank']} / "
         f"{scope} / {report['board']}"
-        + (f" / ランク帯 {report['rank_band']}"
+        + (f" / ランク帯 {RANK_BAND_NAMES[report['rank_band']]}"
            if report.get("rank_band") else ""))
     lines.append(
         f"対象デッキ {report['deck_count']} 件、試合数合計 "
