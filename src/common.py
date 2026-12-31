@@ -416,7 +416,7 @@ class Fetcher:
         self.deadline = None
         self.last_request_at = None
 
-    def _report(self, message):
+    def report_progress(self, message):
         # 進捗表示の失敗（標準エラーの切断など）で取得を止めない
         if self.progress is not None:
             try:
@@ -449,7 +449,7 @@ class Fetcher:
             self.last_request_at = self.clock()
             if label:
                 suffix = f"（{attempt}回目）" if attempt > 1 else ""
-                self._report(f"{label}を取得中…{suffix}")
+                self.report_progress(f"{label}を取得中…{suffix}")
             status, resp_headers, body = self.transport(
                 url, headers,
                 connect_timeout=min(CONNECT_TIMEOUT, remaining),
@@ -487,7 +487,7 @@ class Fetcher:
                     status=202,
                 )
             if label:
-                self._report(
+                self.report_progress(
                     f"{label}: HTTP 202 のため{wait:g}秒待って"
                     f"再試行します（{attempt}/{MAX_202_ATTEMPTS}回目）")
             self.sleep(wait)

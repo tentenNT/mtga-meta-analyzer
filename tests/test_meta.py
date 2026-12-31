@@ -1046,3 +1046,39 @@ class ProgressSeparationTest(unittest.TestCase):
             self.assertFalse(reused)
             self.assertTrue(Path(path).exists())
             self.assertIsNone(fetcher.progress)
+
+
+class ReuseProgressGuardTest(unittest.TestCase):
+    def test_reuse_progress_failure_does_not_stop_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([
+                ok(json_body(PERIODS)), ok(json_body(ARCHETYPES)),
+                ok(SITEMAP, "text/xml")])
+            fetcher, _s = make_fetcher(transport)
+            path, _r = fetch_mod.fetch_snapshot(
+                fetch_args(tmp), fetcher=fetcher, now=NOW)
+            for exc in (BrokenPipeError("stderr closed"),
+                        ValueError("closed file")):
+                transport2 = FakeTransport([ok(json_body(PERIODS))])
+                fetcher2, _s = make_fetcher(transport2)
+
+                def broken(_message, exc=exc):
+                    raise exc
+
+                path2, reused = fetch_mod.fetch_snapshot(
+                    fetch_args(tmp), fetcher=fetcher2, now=NOW,
+                    progress=broken)
+                self.assertTrue(reused)
+                self.assertEqual(path2, path)
+
+    def test_bo3_stop_calls_no_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([])
+            fetcher, _s = make_fetcher(transport)
+            messages = []
+            with self.assertRaises(FetchError):
+                fetch_mod.fetch_snapshot(
+                    fetch_args(tmp, event="Traditional_Ladder"),
+                    fetcher=fetcher, now=NOW, progress=messages.append)
+            self.assertEqual(messages, [])
+            self.assertEqual(transport.calls, [])

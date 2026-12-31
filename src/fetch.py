@@ -117,8 +117,8 @@ def fetch_snapshot(args, fetcher=None, now=None, progress=None):
             recent = common.find_recent_snapshot(
                 data_dir, args.event, period_id, args.rank, False, now)
             if recent is not None:
-                if progress is not None:
-                    progress("6時間以内のスナップショットを再利用します")
+                fetcher.report_progress(
+                    "6時間以内のスナップショットを再利用します")
                 state["last_request_at"] = common.iso(now)
                 common.save_state(data_dir, state)
                 return recent, True
